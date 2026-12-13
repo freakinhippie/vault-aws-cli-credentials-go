@@ -244,10 +244,20 @@ func BuildKey(vaultAddr, namespace, mount, role, credentialType, ttl string) str
 
 // BuildTokenKey isolates cached credentials by the current Vault login. Only a
 // digest is stored in keyring metadata; the Vault token never leaves this process.
-// The version prefix deliberately prevents reuse of older, unscoped entries.
-func BuildTokenKey(vaultAddr, namespace, mount, role, credentialType, ttl, token string) string {
+// A scope adds a separate, length-prefixed digest while preserving existing keys
+// when the scope is omitted.
+func BuildTokenKey(vaultAddr, namespace, mount, role, credentialType, ttl, token string, scope ...string) string {
 	contextKey := BuildKey(vaultAddr, namespace, mount, role, credentialType, ttl)
 	sum := sha256.Sum256([]byte("vaultcreds-cache-v2\x00" + contextKey + "\x00" + token))
+	if len(scope) > 0 {
+		var hashed strings.Builder
+		hashed.WriteString("vaultcreds-cache-v2-scoped\x00")
+		hashed.Write(sum[:])
+		for _, field := range scope {
+			fmt.Fprintf(&hashed, "%d:%s;", len(field), field)
+		}
+		sum = sha256.Sum256([]byte(hashed.String()))
+	}
 	readable := contextKey[:strings.LastIndexByte(contextKey, '.')]
 	return readable + ".v2-" + hex.EncodeToString(sum[:])
 }

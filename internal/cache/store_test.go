@@ -409,3 +409,26 @@ func TestCacheKeysIsolateLoginAndExactRequest(t *testing.T) {
 		t.Fatal("equivalent request did not reuse cache key")
 	}
 }
+
+func TestCacheKeysIsolateScopedRequests(t *testing.T) {
+	key := func(token string, scope ...string) string {
+		return BuildTokenKey("https://vault.example", "", "aws", "role", "sts", "1h", token, scope...)
+	}
+	const token = "private-token"
+	scope := []string{"policy contents", "900", "description", "us-east-1", "https://sts.example"}
+	scoped := key(token, scope...)
+	if scoped == key(token) || scoped == key("another-token", scope...) || strings.Contains(scoped, token) ||
+		strings.Contains(scoped, scope[0]) || strings.Contains(scoped, scope[2]) {
+		t.Fatal("scoped key must bind the login and scope without exposing them")
+	}
+	for index, field := range scope {
+		changed := append([]string(nil), scope...)
+		changed[index] = field + "changed"
+		if scoped == key(token, changed...) {
+			t.Errorf("changing scope field %d reused the cache key", index)
+		}
+	}
+	if key(token, "a:b", "c") == key(token, "a", "b:c") {
+		t.Fatal("different scope field boundaries reused a cache key")
+	}
+}

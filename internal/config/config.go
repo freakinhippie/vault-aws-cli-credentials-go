@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/sts"
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/vault"
 )
 
@@ -52,6 +53,11 @@ Flags:
   -r, --role string          Vault role (env: VAULTCREDS_ROLE) [required]
   -t, --ttl string           Requested credential TTL (env: VAULTCREDS_TTL, default: 1h)
   -T, --type string          Credential type: sts or creds (env: VAULTCREDS_CREDENTIAL_TYPE, default: sts)
+      --scope-down-policy string  Path to an IAM policy JSON file (env: VAULTCREDS_SCOPE_DOWN_POLICY)
+      --scope-duration string     Scoped session duration (env: VAULTCREDS_SCOPE_DURATION)
+      --scope-description string  Scoped session description for CloudTrail (env: VAULTCREDS_SCOPE_DESCRIPTION)
+      --sts-region string         Regional STS signing region (env: VAULTCREDS_STS_REGION)
+      --sts-endpoint string       Optional STS endpoint override (env: VAULTCREDS_STS_ENDPOINT)
       --cache                Enable secure credential caching (env: VAULTCREDS_CACHE_CREDENTIALS)
       --cache-list           List cache entries
       --cache-purge string   Purge comma-separated cache key(s)
@@ -95,6 +101,7 @@ type Config struct {
 	Role                     string
 	TTL                      string
 	CredentialType           string
+	Scope                    sts.ScopeRequest
 	ClientTimeout            time.Duration
 	CacheCredentials         bool
 	CacheList                bool
@@ -118,6 +125,11 @@ type fileConfig struct {
 	Role             string
 	TTL              string
 	CredentialType   string
+	ScopePolicyPath  string
+	ScopeDuration    string
+	ScopeDescription string
+	STSRegion        string
+	STSEndpoint      string
 	CacheCredentials *bool
 	CacheKeyctlScope string
 }
@@ -140,6 +152,11 @@ func Load(args []string, environ []string) (Config, error) {
 		flagRole                     string
 		flagTTL                      string
 		flagType                     string
+		flagScopePolicy              string
+		flagScopeDuration            string
+		flagScopeDescription         string
+		flagSTSRegion                string
+		flagSTSEndpoint              string
 		flagCache                    bool
 		flagCacheList                bool
 		flagCachePurge               string
@@ -167,6 +184,11 @@ func Load(args []string, environ []string) (Config, error) {
 	fs.StringVar(&flagTTL, "ttl", "", "Credential TTL")
 	fs.StringVar(&flagType, "T", "", "Credential type (sts or creds)")
 	fs.StringVar(&flagType, "type", "", "Credential type (sts or creds)")
+	fs.StringVar(&flagScopePolicy, "scope-down-policy", "", "Path to an IAM policy JSON file")
+	fs.StringVar(&flagScopeDuration, "scope-duration", "", "Scoped session duration")
+	fs.StringVar(&flagScopeDescription, "scope-description", "", "Scoped session description for CloudTrail")
+	fs.StringVar(&flagSTSRegion, "sts-region", "", "Regional STS signing region")
+	fs.StringVar(&flagSTSEndpoint, "sts-endpoint", "", "Optional STS endpoint override")
 	fs.BoolVar(&flagCache, "cache", false, "Cache credentials in secure storage")
 	fs.StringVar(&flagCacheKeyctlScope, "cache-keyctl-scope", "", "Linux kernel keyring scope")
 	fs.BoolVar(&flagCacheList, "cache-list", false, "List cache entries")
@@ -333,6 +355,26 @@ func Load(args []string, environ []string) (Config, error) {
 		return Config{}, err
 	}
 	if err := validate(cfg); err != nil {
+		return Config{}, err
+	}
+
+	if seen["scope-down-policy"] && strings.TrimSpace(flagScopePolicy) == "" {
+		return Config{}, errors.New("--scope-down-policy requires a non-empty file path")
+	}
+	if seen["scope-duration"] && strings.TrimSpace(flagScopeDuration) == "" {
+		return Config{}, errors.New("--scope-duration requires a duration")
+	}
+	cfg.Scope, err = loadScope(
+		firstSeen(flagScopePolicy, seen, "scope-down-policy", "", env, "VAULTCREDS_SCOPE_DOWN_POLICY", fc.ScopePolicyPath, ""),
+		firstSeen(flagScopeDuration, seen, "scope-duration", "", env, "VAULTCREDS_SCOPE_DURATION", fc.ScopeDuration, ""),
+		sts.ScopeRequest{
+			Description: firstSeen(flagScopeDescription, seen, "scope-description", "", env, "VAULTCREDS_SCOPE_DESCRIPTION", fc.ScopeDescription, ""),
+			Region: firstSeen(flagSTSRegion, seen, "sts-region", "", env, "VAULTCREDS_STS_REGION", fc.STSRegion,
+				envOrFile(env, "AWS_REGION", env["AWS_DEFAULT_REGION"])),
+			Endpoint: firstSeen(flagSTSEndpoint, seen, "sts-endpoint", "", env, "VAULTCREDS_STS_ENDPOINT", fc.STSEndpoint, ""),
+		},
+	)
+	if err != nil {
 		return Config{}, err
 	}
 

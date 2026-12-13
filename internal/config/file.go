@@ -76,6 +76,16 @@ func parseConfigFile(path string) (fileConfig, error) {
 			cfg.TTL = value
 		case "credential_type", "type":
 			cfg.CredentialType = value
+		case "scope_down_policy":
+			cfg.ScopePolicyPath = value
+		case "scope_duration":
+			cfg.ScopeDuration = value
+		case "scope_description":
+			cfg.ScopeDescription = value
+		case "sts_region":
+			cfg.STSRegion = value
+		case "sts_endpoint":
+			cfg.STSEndpoint = value
 		case "cache_keyctl_scope":
 			cfg.CacheKeyctlScope = value
 		case "cache", "cache_credentials":

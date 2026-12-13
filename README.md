@@ -48,6 +48,11 @@ Configuration precedence is:
 | `-r`, `--role`         | `VAULTCREDS_ROLE`               | Vault role                                        |
 | `-t`, `--ttl`          | `VAULTCREDS_TTL`                | Requested credential TTL (default `1h`)           |
 | `-T`, `--type`         | `VAULTCREDS_CREDENTIAL_TYPE`    | Credential type: `sts` or `creds` (default `sts`) |
+| `--scope-down-policy`  | `VAULTCREDS_SCOPE_DOWN_POLICY`  | Path to an IAM policy JSON file                   |
+| `--scope-duration`     | `VAULTCREDS_SCOPE_DURATION`     | Scoped session duration from 1 second to 36 hours |
+| `--scope-description`  | `VAULTCREDS_SCOPE_DESCRIPTION`  | Description recorded in AWS CloudTrail            |
+| `--sts-region`         | `VAULTCREDS_STS_REGION`         | Regional STS signing region                       |
+| `--sts-endpoint`       | `VAULTCREDS_STS_ENDPOINT`       | Optional trusted STS endpoint override            |
 | `--cache`              | `VAULTCREDS_CACHE_CREDENTIALS`  | Enable secure credential caching                  |
 | `--cache-keyctl-scope` | `VAULTCREDS_CACHE_KEYCTL_SCOPE` | Linux kernel keyring scope (default `session`)    |
 | `--validate-config`    | N/A                             | Validate config and exit                          |
@@ -93,12 +98,48 @@ Token resolution matches Vault CLI behavior order:
    external helper is reported as an error instead of being masked by a stale
    token file)
 
+## Scoped STS credentials
+
+Supply a scope-down policy file, a scoped session duration, or both. The
+corresponding config file keys are `scope_down_policy`, `scope_duration`,
+`scope_description`, `sts_region`, and `sts_endpoint`. Policy files are resolved
+relative to the working directory unless the path is absolute or begins with
+`~/`. The file must contain a JSON IAM policy of at most 2,048 characters.
+`--validate-config` checks these inputs locally.
+
+Use a Vault AWS secrets role that issues `assumed_role` or `federation_token`
+credentials. Either Vault endpoint works with a role that returns temporary
+credentials. Grant `sts:GetScopedCredentials` on `*` in the parent session's
+effective permissions, including any session policy configured on the Vault role.
+For a fixed permissions filter on these Vault roles, configure
+`policy_document` or `policy_arns` directly on the role.
+
+The optional policy limits the parent's effective permissions. A duration-only
+request preserves them. Duration accepts whole seconds or a Go duration such as
+`15m` and must fit within the parent session's remaining lifetime. Omit duration
+to inherit the parent's expiration. Keep descriptions non-sensitive because AWS
+records them in CloudTrail. [AWS STS API reference](https://docs.aws.amazon.com/STS/latest/APIReference/API_GetScopedCredentials.html)
+
+Region selection uses `--sts-region`, `VAULTCREDS_STS_REGION`, `sts_region`,
+`AWS_REGION`, then `AWS_DEFAULT_REGION`. Set it explicitly in a
+`credential_process` invocation when the profile only defines its own
+`region`. Use trusted endpoints for overrides, such as a regional STS
+PrivateLink endpoint with a verified HTTPS certificate. Plain HTTP is supported
+only for loopback IPs used by local tests.
+
+For agents, have a trusted process choose the policy and supply only the scoped
+credentials. Give the parent role the minimum permissions needed, and omit
+`sts:AssumeRole` from task policies unless required. Role assumption creates a
+session with its own permissions. [AWS permissions and service limitations](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_temp_control-access_getscopedcredentials.html)
+
 ## Credential Caching
 
 Caching is disabled by default. Cache entries are isolated by the current Vault
 token and exact request context. Token resolution runs even for cache hits;
 logging out or switching tokens cannot reuse another login's cached credentials.
 Caching does not revalidate a token with Vault on every hit.
+
+With scoping enabled, the cache stores the scoped session and keys it by the effective scope, including policy contents. Editing the policy causes a cache miss. Each cache hit reuses an existing issuance and emits no new STS event.
 
 See [the security audit](SECURITY_AUDIT.md) for findings, fixes, and validation limits.
 
@@ -147,6 +188,12 @@ credential_process = /usr/local/bin/vaultcreds --vault-addr=https://vault.exampl
 region = us-east-1
 ```
 
+```ini
+[profile vault-agent]
+credential_process = /usr/local/bin/vaultcreds --vault-addr=https://vault.example.com:8200 --role=agent-base --sts-region=us-east-1 --scope-down-policy=/etc/vaultcreds/agent-scope.json --scope-duration=15m --scope-description=agent-task
+region = us-east-1
+```
+
 ## Status
 
 Implemented:
@@ -154,6 +201,7 @@ Implemented:
 - Config loading and validation
 - Vault token resolution (env, helper, token file)
 - Vault AWS credential retrieval (`sts` and `creds`)
+- Optional permission and lifetime scoping through AWS STS
 - Credential-process JSON output
 - Optional secure caching (Linux/macOS/Windows)
 - Command-path tests for cache hit/miss, token errors, Vault errors, and successful output

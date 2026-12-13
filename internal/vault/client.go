@@ -15,15 +15,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/awscred"
 )
 
 const (
 	defaultRequestTimeout = 60 * time.Second
 	maxResponseBytes      = 1 << 20
-	// expirationSkewMargin trims a small amount off reported expirations so a
-	// client clock running slightly behind the Vault server does not serve
-	// credentials past their real expiry.
-	expirationSkewMargin = 30 * time.Second
 )
 
 type ClientConfig struct {
@@ -224,11 +222,7 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 			return AWSCredentials{}, errors.New("vault lease duration is out of range")
 		}
 		lease := time.Duration(payload.LeaseDuration) * time.Second
-		margin := expirationSkewMargin
-		if lease/10 < margin {
-			margin = lease / 10
-		}
-		expiration := started.Add(lease - margin)
+		expiration := awscred.SkewedExpiration(started.Add(lease), lease)
 		if !expiration.After(c.now().UTC()) {
 			return AWSCredentials{}, errors.New("vault credentials expired before the response was received")
 		}
