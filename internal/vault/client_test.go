@@ -248,8 +248,8 @@ func TestClientGetAWSCredentialsError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("expected permission denied in error, got: %v", err)
+	if !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected status without server message in error, got: %v", err)
 	}
 }
 

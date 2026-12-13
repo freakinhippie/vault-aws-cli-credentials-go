@@ -35,6 +35,9 @@ type ClientConfig struct {
 	SkipVerify       bool
 	ClientTimeout    time.Duration
 	DisableRedirects bool
+	TLSServerName    string
+	ClientCertPath   string
+	ClientKeyPath    string
 }
 
 type Client struct {
@@ -60,10 +63,24 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if strings.TrimSpace(cfg.Token) == "" {
 		return nil, errors.New("vault token cannot be empty")
 	}
+	if err := ValidateAddress(cfg.Addr); err != nil {
+		return nil, err
+	}
 
 	tlsConfig, err := newTLSConfig(cfg.CACertPath, cfg.CAPath, cfg.SkipVerify)
 	if err != nil {
 		return nil, err
+	}
+	tlsConfig.ServerName = cfg.TLSServerName
+	if (cfg.ClientCertPath == "") != (cfg.ClientKeyPath == "") {
+		return nil, errors.New("VAULT_CLIENT_CERT and VAULT_CLIENT_KEY must be set together")
+	}
+	if cfg.ClientCertPath != "" {
+		cert, err := tls.LoadX509KeyPair(cfg.ClientCertPath, cfg.ClientKeyPath)
+		if err != nil {
+			return nil, fmt.Errorf("load Vault TLS client certificate: %w", err)
+		}
+		tlsConfig.Certificates = []tls.Certificate{cert}
 	}
 
 	transport, ok := http.DefaultTransport.(*http.Transport)
@@ -98,6 +115,9 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 }
 
 func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialType, ttl string) (AWSCredentials, error) {
+	if err := ValidateCredentialPath(mount, role, credentialType); err != nil {
+		return AWSCredentials{}, err
+	}
 	// Vault's timeout covers the logical request, including its redirect hop.
 	if c.httpClient.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -136,12 +156,15 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 	}
 	if !c.disableRedirects && (resp.StatusCode == 301 || resp.StatusCode == 302 || resp.StatusCode == 307) {
 		target, locationErr := resp.Location()
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if locationErr != nil {
 			return AWSCredentials{}, errors.New("vault redirect has an invalid or missing Location")
 		}
 		if req.URL.Scheme == "https" && target.Scheme != "https" {
 			return AWSCredentials{}, errors.New("vault redirect would cause protocol downgrade")
+		}
+		if target.User != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.Fragment != "" {
+			return AWSCredentials{}, errors.New("vault redirect has an unsafe target URL")
 		}
 		redirected := req.Clone(ctx)
 		redirected.URL = target
@@ -175,14 +198,11 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 	decodeErr := json.Unmarshal(body, &payload)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if decodeErr == nil && len(payload.Errors) > 0 {
-			return AWSCredentials{}, fmt.Errorf("vault request failed: status %d: %s", resp.StatusCode, strings.Join(payload.Errors, "; "))
-		}
 		return AWSCredentials{}, fmt.Errorf("vault request failed: status %d", resp.StatusCode)
 	}
 
 	if decodeErr != nil {
-		return AWSCredentials{}, fmt.Errorf("decode vault response: status %d: %w", resp.StatusCode, decodeErr)
+		return AWSCredentials{}, fmt.Errorf("decode vault response: invalid JSON payload (status %d)", resp.StatusCode)
 	}
 
 	if payload.Data.AccessKey == "" || payload.Data.SecretKey == "" {
@@ -196,6 +216,9 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 		SecretAccessKey: payload.Data.SecretKey,
 		SessionToken:    payload.Data.SecurityToken,
 	}
+	if payload.LeaseDuration < 0 || (creds.SessionToken != "" && payload.LeaseDuration == 0) {
+		return AWSCredentials{}, errors.New("vault response has no usable credential lease duration")
+	}
 	if payload.LeaseDuration > 0 {
 		if payload.LeaseDuration > math.MaxInt64/int64(time.Second) {
 			return AWSCredentials{}, errors.New("vault lease duration is out of range")
@@ -205,15 +228,21 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 		if lease/10 < margin {
 			margin = lease / 10
 		}
-		expiresAt := started.Add(lease - margin).Format(time.RFC3339)
+		expiration := started.Add(lease - margin)
+		if !expiration.After(c.now().UTC()) {
+			return AWSCredentials{}, errors.New("vault credentials expired before the response was received")
+		}
+		expiresAt := expiration.Format(time.RFC3339)
 		creds.Expiration = &expiresAt
 	}
 	return creds, nil
 }
 
 func newTLSConfig(caCertPath, caPath string, skipVerify bool) (*tls.Config, error) {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
+	// A custom CA replaces system roots, matching the Vault CLI. Otherwise any
+	// publicly trusted CA could authenticate a private Vault deployment.
+	var pool *x509.CertPool
+	if caCertPath != "" || caPath != "" {
 		pool = x509.NewCertPool()
 	}
 
@@ -228,7 +257,7 @@ func newTLSConfig(caCertPath, caPath string, skipVerify bool) (*tls.Config, erro
 		}
 	}
 
-	if caPath != "" {
+	if caCertPath == "" && caPath != "" {
 		if err := appendCertsFromDir(pool, caPath); err != nil {
 			return nil, err
 		}
@@ -247,6 +276,23 @@ func newTLSConfig(caCertPath, caPath string, skipVerify bool) (*tls.Config, erro
 // hard error so a broken CA setup cannot fail silently; files that read but
 // contain no certificates are ignored.
 func appendCertsFromDir(pool *x509.CertPool, dir string) error {
+	return appendCertsFromDirSeen(pool, dir, make(map[string]bool), 0)
+}
+
+func appendCertsFromDirSeen(pool *x509.CertPool, dir string, active map[string]bool, depth int) error {
+	realPath, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return fmt.Errorf("resolve VAULT_CAPATH directory: %w", err)
+	}
+	realPath, err = filepath.Abs(realPath)
+	if err != nil {
+		return fmt.Errorf("resolve VAULT_CAPATH directory: %w", err)
+	}
+	if active[realPath] || depth > 64 {
+		return errors.New("VAULT_CAPATH contains a directory cycle or exceeds the nesting limit")
+	}
+	active[realPath] = true
+	defer delete(active, realPath)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read VAULT_CAPATH: %w", err)
@@ -258,10 +304,13 @@ func appendCertsFromDir(pool *x509.CertPool, dir string) error {
 			return fmt.Errorf("read VAULT_CAPATH entry %s: %w", full, err)
 		}
 		if info.IsDir() {
-			if err := appendCertsFromDir(pool, full); err != nil {
+			if err := appendCertsFromDirSeen(pool, full, active, depth+1); err != nil {
 				return err
 			}
 			continue
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("VAULT_CAPATH entry %s is not a regular certificate file", full)
 		}
 		// #nosec G304 -- VAULT_CAPATH contents are explicitly user-selected certificate files.
 		pem, err := os.ReadFile(full)

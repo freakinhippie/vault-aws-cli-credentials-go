@@ -45,10 +45,7 @@ builds:
       - -s -w -X main.version={{.Version}}
     hooks:
       post:
-        - >-
-          codesign --force --timestamp --options runtime
-          --sign "{{ .Env.APPLE_CODESIGN_IDENTITY }}"
-          "{{ .Path }}"
+        - 'bash .github/scripts/sign-notarize-darwin.sh "{{ .Path }}"'
 
 archives:
   - id: vaultcreds-archives

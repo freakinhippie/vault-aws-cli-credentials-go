@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/vault"
 )
 
 var ErrHelpRequested = errors.New("help requested")
@@ -63,6 +65,7 @@ Flags:
 
 Additional Vault env vars:
   VAULT_TOKEN, VAULT_TOKEN_HELPER, VAULT_NAMESPACE, VAULT_SKIP_VERIFY,
+  VAULT_TLS_SERVER_NAME, VAULT_CLIENT_CERT, VAULT_CLIENT_KEY,
   VAULT_DISABLE_REDIRECTS, VAULT_CLIENT_TIMEOUT (seconds or Go duration, default 60s)
 
 Examples (AWS shared config):
@@ -84,6 +87,9 @@ type Config struct {
 	VaultTokenHelper         string
 	VaultSkipVerify          bool
 	VaultDisableRedirects    bool
+	VaultTLSServerName       string
+	VaultClientCert          string
+	VaultClientKey           string
 	CacheKeyctlScope         string
 	Mount                    string
 	Role                     string
@@ -257,6 +263,9 @@ func Load(args []string, environ []string) (Config, error) {
 	cfg.VaultNamespace = envOrFile(env, "VAULT_NAMESPACE", fc.VaultNamespace)
 	cfg.VaultToken = envOrFile(env, "VAULT_TOKEN", fc.VaultToken)
 	cfg.VaultTokenHelper = envOrFile(env, "VAULT_TOKEN_HELPER", fc.VaultTokenHelper)
+	cfg.VaultTLSServerName = env["VAULT_TLS_SERVER_NAME"]
+	cfg.VaultClientCert = env["VAULT_CLIENT_CERT"]
+	cfg.VaultClientKey = env["VAULT_CLIENT_KEY"]
 	if v := firstSeen(flagVaultCACert, seen, "C", "vault-cacert", env, "VAULT_CACERT", fc.VaultCACert, ""); v != "" {
 		expanded, err := expandHome(v)
 		if err != nil {
@@ -374,6 +383,15 @@ func validate(cfg Config) error {
 	}
 	if cfg.Mount == "" {
 		return errors.New("mount cannot be empty")
+	}
+	if err := vault.ValidateAddress(cfg.VaultAddr); err != nil {
+		return err
+	}
+	if err := vault.ValidateCredentialPath(cfg.Mount, cfg.Role, cfg.CredentialType); err != nil {
+		return err
+	}
+	if (cfg.VaultClientCert == "") != (cfg.VaultClientKey == "") {
+		return errors.New("VAULT_CLIENT_CERT and VAULT_CLIENT_KEY must be set together")
 	}
 	if err := validateTTL(cfg.TTL); err != nil {
 		return err

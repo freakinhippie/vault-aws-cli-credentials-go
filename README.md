@@ -59,9 +59,15 @@ Additional Vault variables honored:
 - `VAULT_TOKEN_HELPER`
 - `VAULT_NAMESPACE`
 - `VAULT_SKIP_VERIFY`
+- `VAULT_TLS_SERVER_NAME` (TLS hostname/SNI override)
+- `VAULT_CLIENT_CERT` and `VAULT_CLIENT_KEY` (PEM client certificate and key; set together)
 - `VAULT_CLIENT_TIMEOUT` (seconds or Go duration such as `90s`; default 60s)
 - `VAULT_CONFIG_PATH` (overrides the `~/.vault` CLI config used to discover `token_helper`)
 - `VAULT_DISABLE_REDIRECTS` (default `false`)
+
+Custom CA settings replace system trust roots; `VAULT_CACERT` takes precedence
+over `VAULT_CAPATH`, matching the Vault CLI. Vault URLs must be absolute HTTP(S)
+URLs without embedded credentials, query strings, or fragments.
 
 HTTP redirects mirror the Vault client: one redirect for status 301, 302, or 307,
 including a change of host, with authentication and namespace headers preserved.
@@ -89,7 +95,12 @@ Token resolution matches Vault CLI behavior order:
 
 ## Credential Caching
 
-Caching is disabled by default.
+Caching is disabled by default. Cache entries are isolated by the current Vault
+token and exact request context. Token resolution runs even for cache hits;
+logging out or switching tokens cannot reuse another login's cached credentials.
+Caching does not revalidate a token with Vault on every hit.
+
+See [the security audit](SECURITY_AUDIT.md) for findings, fixes, and validation limits.
 
 When enabled (`--cache` or `VAULTCREDS_CACHE_CREDENTIALS=true`), `vaultcreds` uses secure OS storage when available:
 

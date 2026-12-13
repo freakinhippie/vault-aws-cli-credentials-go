@@ -281,7 +281,7 @@ func splitCommand(input string) ([]string, error) {
 	}
 
 	if quote != 0 {
-		return nil, fmt.Errorf("unterminated quote in command %q", input)
+		return nil, errors.New("unterminated quote in token helper command")
 	}
 	if curr.Len() > 0 {
 		parts = append(parts, curr.String())

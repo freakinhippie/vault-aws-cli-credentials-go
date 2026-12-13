@@ -389,7 +389,7 @@ func TestTokenHelperProcess(t *testing.T) {
 	}
 	switch mode {
 	case "stderr":
-		fmt.Fprintln(os.Stderr, "agent not unlocked")
+		fmt.Fprintln(os.Stderr, "PRIVATE_TOKEN agent not unlocked")
 		os.Exit(1)
 	case "sleep":
 		time.Sleep(2 * time.Second)
@@ -417,11 +417,11 @@ func helperCommand(t *testing.T, mode string) string {
 	return `"` + executable + `" -test.run=^TestTokenHelperProcess$ -- ` + mode
 }
 
-func TestTokenHelperStderrIncludedInError(t *testing.T) {
+func TestTokenHelperStderrNeverIncludedInError(t *testing.T) {
 	t.Parallel()
 	_, err := NewTokenResolver().Resolve(t.Context(), TokenOptions{TokenHelper: helperCommand(t, "stderr")})
-	if err == nil || !strings.Contains(err.Error(), "agent not unlocked") {
-		t.Fatalf("expected helper stderr, got %v", err)
+	if err == nil || strings.Contains(err.Error(), "PRIVATE_TOKEN") || strings.Contains(err.Error(), "agent not unlocked") {
+		t.Fatalf("expected failure without helper stderr, got %v", err)
 	}
 }
 

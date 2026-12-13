@@ -11,11 +11,19 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-The CI workflow runs tests/build checks and then runs:
+The CI workflow requires unit tests, integration tests, race detection, vulnerability
+checks, and platform builds before releasing. GoReleaser v2.18.2 is pinned in the
+workflows. It then runs:
 
 ```bash
 goreleaser release --clean --skip=chocolatey
 ```
+
+Each Darwin binary is signed, its signature verified, and its notarization status
+checked for `Accepted` in a build hook before GoReleaser can publish any artifacts.
+The hook requires `APPLE_CODESIGN_IDENTITY`, `APPLE_NOTARY_KEY_PATH`,
+`APPLE_NOTARY_KEY_ID`, and `APPLE_NOTARY_ISSUER_ID`. Local signed snapshots require
+these settings too.
 
 Chocolatey is published by a dedicated workflow on GitHub Release publication.
 
@@ -82,3 +90,9 @@ not assume an icon is published until that wiring exists.
 - Apple code signing and notarization also use macOS tooling independently of
   the CGO requirement.
 - Chocolatey publication runs as a separate Windows workflow after release publication.
+
+The manual signing workflow accepts only commits reachable from `main` before
+setting up build tools or accessing signing secrets. After changes to Apple
+signing, run that workflow against an audited `main` commit to validate the real
+Keychain and Apple notary service. Local shell tests verify that failures block
+publication but cannot replace a native signing run.

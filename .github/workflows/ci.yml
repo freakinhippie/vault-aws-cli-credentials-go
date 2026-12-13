@@ -18,6 +18,26 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+      - name: Verify dependencies
+        run: go mod verify
+      - name: Vet
+        run: go vet ./...
+      - name: Verify notarization gate
+        run: bash .github/scripts/test-sign-notarize.sh
+      - name: Race detector
+        run: go test -race ./...
+      - name: Check reachable vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+
   test:
     runs-on: ${{ matrix.os }}
     strategy:
@@ -64,6 +84,7 @@ jobs:
           set -euo pipefail
           VAULT_VERSION=1.21.4
           curl -fsSL -o /tmp/vault.zip "https://releases.hashicorp.com/vault/${VAULT_VERSION}/vault_${VAULT_VERSION}_linux_amd64.zip"
+          echo '889b681990fe221b884b7932fa9c9dd0ee9811b9349554f1aa287ab63c9f3dae  /tmp/vault.zip' | sha256sum --check --strict
           unzip -o /tmp/vault.zip -d /usr/local/bin
           vault version
 
@@ -150,6 +171,7 @@ jobs:
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           install-only: true
+          version: v2.18.2
 
       - name: GoReleaser check
         run: goreleaser check
@@ -160,6 +182,8 @@ jobs:
       - test
       - build-binaries
       - goreleaser-dry-run
+      - integration-e2e
+      - security
     runs-on: macos-latest
     permissions:
       contents: write
@@ -169,11 +193,16 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.ref }}
+          persist-credentials: false
 
       - name: Ensure tag commit is on main
         run: |
-          git fetch --no-tags origin main
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "Checked-out tag no longer matches the triggering commit" >&2
+            exit 1
+          fi
           if ! git merge-base --is-ancestor "$GITHUB_SHA" "origin/main"; then
             echo "Tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not reachable from origin/main" >&2
             exit 1
@@ -188,6 +217,7 @@ jobs:
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           install-only: true
+          version: v2.18.2
 
       - name: Validate Apple signing and notarization secrets
         env:
@@ -224,8 +254,11 @@ jobs:
           set -euo pipefail
           KEYCHAIN_PATH="$RUNNER_TEMP/codesign.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 20)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          umask 077
           CERT_PATH="$RUNNER_TEMP/developer_id.p12"
 
+          echo "APPLE_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           echo "$APPLE_DEVELOPER_ID_CERT_P12_B64" | base64 --decode > "$CERT_PATH"
 
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -245,10 +278,6 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" "/Library/Keychains/System.keychain"
           security default-keychain -d user -s "$KEYCHAIN_PATH"
 
-          {
-            echo "APPLE_KEYCHAIN_PATH=$KEYCHAIN_PATH"
-            echo "APPLE_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD"
-          } >> "$GITHUB_ENV"
 
       - name: Verify imported code-signing identity
         env:
@@ -269,53 +298,33 @@ jobs:
           APPLE_NOTARY_API_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_B64 }}
         run: |
           set -euo pipefail
+          umask 077
           NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+          echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
           echo "$APPLE_NOTARY_API_KEY_P8_B64" | base64 --decode > "$NOTARY_KEY_PATH"
           chmod 600 "$NOTARY_KEY_PATH"
-          echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_SSH_KEY: ${{ secrets.HOMEBREW_TAP_SSH_KEY }}
           APPLE_CODESIGN_IDENTITY: ${{ vars.APPLE_CODESIGN_IDENTITY }}
-        run: goreleaser release --clean --skip=chocolatey
-
-      - name: Notarize Darwin archives
-        env:
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
           APPLE_NOTARY_KEY_PATH: ${{ env.APPLE_NOTARY_KEY_PATH }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_NOTARY_KEY_PATH:-}" ] || [ ! -f "$APPLE_NOTARY_KEY_PATH" ]; then
-            echo "Missing notary API key file at APPLE_NOTARY_KEY_PATH: ${APPLE_NOTARY_KEY_PATH:-<unset>}" >&2
-            exit 1
-          fi
-          shopt -s nullglob
-          files=(dist/*_darwin_*.zip)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No Darwin zip artifacts found in dist/" >&2
-            exit 1
-          fi
-
-          for file in "${files[@]}"; do
-            echo "Submitting $file for notarization"
-            xcrun notarytool submit "$file" \
-              --key "$APPLE_NOTARY_KEY_PATH" \
-              --key-id "$APPLE_NOTARY_KEY_ID" \
-              --issuer "$APPLE_NOTARY_ISSUER_ID" \
-              --team-id "$APPLE_TEAM_ID" \
-              --wait
-          done
+        run: goreleaser release --clean --skip=chocolatey
 
       - name: Cleanup temporary keychain
         if: always()
         env:
           APPLE_KEYCHAIN_PATH: ${{ env.APPLE_KEYCHAIN_PATH }}
+          APPLE_NOTARY_KEY_PATH: ${{ env.APPLE_NOTARY_KEY_PATH }}
         run: |
           set -euo pipefail
+          rm -f "$RUNNER_TEMP/developer_id.p12"
+          if [ -n "${APPLE_NOTARY_KEY_PATH:-}" ]; then
+            rm -f "$APPLE_NOTARY_KEY_PATH"
+          fi
           if [ -n "${APPLE_KEYCHAIN_PATH:-}" ] && [ -f "$APPLE_KEYCHAIN_PATH" ]; then
             security delete-keychain "$APPLE_KEYCHAIN_PATH"
           fi

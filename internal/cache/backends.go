@@ -14,7 +14,7 @@ const (
 	serviceName = "vaultcreds"
 )
 
-var openKeyring = keyring.Open
+var openKeyring = openNonInteractiveKeyring
 var availableBackends = keyring.AvailableBackends
 
 // preferredSecureBackends lists, per OS, the keyring backends that store
@@ -38,6 +38,9 @@ func NewDefaultStore() (*Store, error) {
 }
 
 func newStoreWithScope(scope string) (*Store, error) {
+	if err := prepareKeyringAccess(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNoSecureBackend, err)
+	}
 	cfg, _, err := defaultKeyringConfig()
 	if err != nil {
 		return nil, err
@@ -143,10 +146,12 @@ func defaultKeyringConfigForOS(goos string, available []keyring.BackendType) (ke
 	}
 
 	return keyring.Config{
-		ServiceName:     serviceName,
-		AllowedBackends: allowed,
-		KeyCtlScope:     "session",
-		PassPrefix:      serviceName,
+		ServiceName:                    serviceName,
+		AllowedBackends:                allowed,
+		KeyCtlScope:                    "session",
+		PassPrefix:                     serviceName,
+		KeychainAccessibleWhenUnlocked: true,
+		KeychainTrustApplication:       true,
 	}, string(allowed[0]), nil
 }
 

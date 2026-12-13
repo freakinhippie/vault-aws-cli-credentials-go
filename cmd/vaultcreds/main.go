@@ -112,7 +112,17 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		return runCacheMaintenance(ctx, cfg, stdout, stderr, deps)
 	}
 
-	cacheKey := cache.BuildKey(cfg.VaultAddr, cfg.VaultNamespace, cfg.Mount, cfg.Role, cfg.CredentialType, cfg.TTL)
+	tokenResolver := deps.newTokenResolver()
+	token, err := tokenResolver.Resolve(ctx, vault.TokenOptions{
+		Token:       cfg.VaultToken,
+		TokenHelper: cfg.VaultTokenHelper,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "vault token error: %v\n", err)
+		return 2
+	}
+
+	cacheKey := cache.BuildTokenKey(cfg.VaultAddr, cfg.VaultNamespace, cfg.Mount, cfg.Role, cfg.CredentialType, cfg.TTL, token)
 	var credentialCache credentialCache
 	if cfg.CacheCredentials {
 		credentialCache, err = deps.newCacheStore(ctx, cfg.CacheKeyctlScope)
@@ -136,16 +146,6 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		}
 	}
 
-	tokenResolver := deps.newTokenResolver()
-	token, err := tokenResolver.Resolve(ctx, vault.TokenOptions{
-		Token:       cfg.VaultToken,
-		TokenHelper: cfg.VaultTokenHelper,
-	})
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "vault token error: %v\n", err)
-		return 2
-	}
-
 	client, err := deps.newVaultClient(vault.ClientConfig{
 		Addr:             cfg.VaultAddr,
 		Token:            token,
@@ -155,6 +155,9 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		SkipVerify:       cfg.VaultSkipVerify,
 		ClientTimeout:    cfg.ClientTimeout,
 		DisableRedirects: cfg.VaultDisableRedirects,
+		TLSServerName:    cfg.VaultTLSServerName,
+		ClientCertPath:   cfg.VaultClientCert,
+		ClientKeyPath:    cfg.VaultClientKey,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "vault client error: %v\n", err)
@@ -224,7 +227,7 @@ func runCacheMaintenance(ctx context.Context, cfg config.Config, stdout, stderr 
 			if entry.Expiration != nil {
 				exp = entry.Expiration.UTC().Format(timeLayout)
 			}
-			_, _ = fmt.Fprintf(stdout, "%s\taccess_key=%s\texpires=%s\tstatus=%s\n", entry.Key, entry.AccessKey, exp, status)
+			_, _ = fmt.Fprintf(stdout, "%s\taccess_key=%s\texpires=%s\tstatus=%s\n", terminalField(entry.Key), terminalField(entry.AccessKey), exp, status)
 		}
 		return 0
 	case len(cfg.CachePurgeKeys) > 0:
@@ -302,13 +305,22 @@ func writeOutput(stdout, stderr io.Writer, payload awscred.ProcessOutput) int {
 		_, _ = fmt.Fprintln(stderr, "output error: refusing to emit credentials without an access key or secret key")
 		return 1
 	}
+	if payload.SessionToken != "" && payload.Expiration == nil {
+		_, _ = fmt.Fprintln(stderr, "output error: session credentials require an expiration")
+		return 1
+	}
 	if payload.Expiration != nil {
 		if strings.TrimSpace(*payload.Expiration) == "" {
 			_, _ = fmt.Fprintln(stderr, "output error: refusing to emit credentials with an empty expiration")
 			return 1
 		}
-		if _, err := time.Parse(time.RFC3339, *payload.Expiration); err != nil {
-			_, _ = fmt.Fprintf(stderr, "output error: invalid expiration %q (want RFC3339)\n", *payload.Expiration)
+		expiresAt, err := time.Parse(time.RFC3339, *payload.Expiration)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "output error: invalid expiration (want RFC3339)")
+			return 1
+		}
+		if !expiresAt.After(time.Now()) {
+			_, _ = fmt.Fprintln(stderr, "output error: refusing to emit expired credentials")
 			return 1
 		}
 	}
@@ -319,7 +331,10 @@ func writeOutput(stdout, stderr io.Writer, payload awscred.ProcessOutput) int {
 		return 1
 	}
 
-	_, _ = fmt.Fprintln(stdout, string(out))
+	if _, err := fmt.Fprintln(stdout, string(out)); err != nil {
+		_, _ = fmt.Fprintln(stderr, "output error: could not write credential document")
+		return 1
+	}
 	return 0
 }
 
@@ -349,4 +364,14 @@ func resolvedBinaryPath() string {
 		return p
 	}
 	return arg0
+}
+
+// terminalField prevents keyring metadata from injecting terminal control sequences.
+func terminalField(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return '?'
+		}
+		return r
+	}, value)
 }

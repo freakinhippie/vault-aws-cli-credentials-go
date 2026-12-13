@@ -495,3 +495,21 @@ func TestLoadVaultDisableRedirects(t *testing.T) {
 		t.Fatalf("redirect config ignored: %v", err)
 	}
 }
+
+func TestLoadVaultTLSIdentity(t *testing.T) {
+	t.Parallel()
+	env := []string{"VAULT_ADDR=https://vault.example", "VAULTCREDS_ROLE=role", "VAULT_TLS_SERVER_NAME=vault.internal", "VAULT_CLIENT_CERT=client.pem", "VAULT_CLIENT_KEY=client.key"}
+	cfg, err := Load(nil, env)
+	if err != nil || cfg.VaultTLSServerName != "vault.internal" || cfg.VaultClientCert != "client.pem" || cfg.VaultClientKey != "client.key" {
+		t.Fatalf("TLS settings not loaded: %v", err)
+	}
+	if _, err := Load(nil, env[:len(env)-1]); err == nil {
+		t.Fatal("accepted client certificate without key")
+	}
+	for _, addr := range []string{"https://vault.example/?token=PRIVATE_SECRET", "https://user:PRIVATE_SECRET@vault.example", "https://vault.example/#PRIVATE_SECRET", "vault.example"} {
+		_, err := Load([]string{"--vault-addr", addr, "--role", "role", "--validate-config"}, nil)
+		if err == nil || strings.Contains(err.Error(), "PRIVATE_SECRET") {
+			t.Fatalf("unsafe address accepted or leaked: %v", err)
+		}
+	}
+}

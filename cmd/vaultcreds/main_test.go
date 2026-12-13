@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/awscred"
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/cache"
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/vault"
 )
@@ -194,6 +195,7 @@ func TestRunVersion(t *testing.T) {
 
 func TestRunCacheHitSkipsVault(t *testing.T) {
 	t.Parallel()
+	exp := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 
 	cacheStore := &fakeCacheStore{
 		loadedHit: true,
@@ -201,6 +203,7 @@ func TestRunCacheHitSkipsVault(t *testing.T) {
 			AccessKeyID:     "AKIA_CACHE",
 			SecretAccessKey: "SECRET_CACHE",
 			SessionToken:    "SESSION_CACHE",
+			Expiration:      &exp,
 		},
 	}
 	vaultCalled := false
@@ -302,7 +305,7 @@ func TestRunVaultError(t *testing.T) {
 func TestRunSuccessWritesCacheAndOutput(t *testing.T) {
 	t.Parallel()
 
-	exp := "2026-02-24T20:00:00Z"
+	exp := "2099-02-24T20:00:00Z"
 	cacheStore := &fakeCacheStore{}
 
 	deps := runDeps{
@@ -352,7 +355,7 @@ func TestRunSuccessWritesCacheAndOutput(t *testing.T) {
 	if out["SessionToken"] != "SESSION" {
 		t.Fatalf("SessionToken mismatch: %s", stdout.String())
 	}
-	if out["Expiration"] != "2026-02-24T20:00:00Z" {
+	if out["Expiration"] != "2099-02-24T20:00:00Z" {
 		t.Fatalf("Expiration must pass through as RFC3339 UTC: %s", stdout.String())
 	}
 	if len(out) != 5 {
@@ -436,7 +439,7 @@ func TestRunCacheWriteErrorWarnsButSucceeds(t *testing.T) {
 	t.Parallel()
 
 	cacheStore := &fakeCacheStore{saveErr: errors.New("write failed")}
-	exp := "2026-02-24T20:00:00Z"
+	exp := "2099-02-24T20:00:00Z"
 	deps := runDeps{
 		newTokenResolver: func() tokenResolver {
 			return &fakeTokenResolver{token: "token"}
@@ -744,5 +747,73 @@ func TestRunForwardsCacheScopeAndRedirectSettings(t *testing.T) {
 	exit := runWithDeps([]string{"--cache", "--cache-keyctl-scope=user"}, env, &stdout, &stderr, deps)
 	if exit != 0 || !cacheCalled || !vaultCalled {
 		t.Fatalf("exit=%d cache=%v vault=%v stderr=%s", exit, cacheCalled, vaultCalled, stderr.String())
+	}
+}
+
+func TestRunCacheRequiresCurrentLogin(t *testing.T) {
+	t.Parallel()
+	store := &fakeCacheStore{loadedHit: true, loaded: cache.CachedCredentials{AccessKeyID: "OLD_ACCESS", SecretAccessKey: "OLD_SECRET"}}
+	resolver := &fakeTokenResolver{token: "login-A"}
+	deps := runDeps{
+		newTokenResolver: func() tokenResolver { return resolver },
+		newCacheStore:    func(context.Context, string) (credentialCache, error) { return store, nil },
+		newVaultClient:   func(vault.ClientConfig) (vaultClient, error) { t.Fatal("unexpected Vault request"); return nil, nil },
+	}
+	var out, stderr strings.Builder
+	if code := runWithDeps([]string{"--cache"}, baseEnv(), &out, &stderr, deps); code != 0 {
+		t.Fatalf("first login: %d %s", code, &stderr)
+	}
+	firstKey := store.loadedKey
+	resolver.token = "login-B"
+	out.Reset()
+	if code := runWithDeps([]string{"--cache"}, baseEnv(), &out, &stderr, deps); code != 0 {
+		t.Fatalf("second login: %d %s", code, &stderr)
+	}
+	if firstKey == store.loadedKey {
+		t.Fatal("different logins used the same cache entry")
+	}
+	resolver.err = vault.ErrNoTokenAvailable
+	store.loadInvoked = false
+	out.Reset()
+	if code := runWithDeps([]string{"--cache"}, baseEnv(), &out, &stderr, deps); code == 0 || out.Len() != 0 || store.loadInvoked {
+		t.Fatal("logged-out invocation accessed cached credentials")
+	}
+}
+
+type failingOutput struct{}
+
+func (failingOutput) Write([]byte) (int, error) { return 0, errors.New("closed pipe") }
+
+func TestOutputFailsClosed(t *testing.T) {
+	t.Parallel()
+	past := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	malformed := "PRIVATE_SECRET"
+	for _, creds := range []vault.AWSCredentials{
+		{AccessKeyID: "A", SecretAccessKey: "S", SessionToken: "T"},
+		{AccessKeyID: "A", SecretAccessKey: "S", Expiration: &past},
+		{AccessKeyID: "A", SecretAccessKey: "S", Expiration: &malformed},
+	} {
+		var out, stderr strings.Builder
+		payload := awscred.ProcessOutput{AccessKeyID: creds.AccessKeyID, SecretAccessKey: creds.SecretAccessKey, SessionToken: creds.SessionToken, Expiration: creds.Expiration}
+		if writeOutput(&out, &stderr, payload) == 0 || out.Len() != 0 || strings.Contains(stderr.String(), malformed) {
+			t.Fatal("unsafe credential output")
+		}
+	}
+	var stderr strings.Builder
+	if writeOutput(failingOutput{}, &stderr, awscred.ProcessOutput{AccessKeyID: "A", SecretAccessKey: "S"}) == 0 {
+		t.Fatal("ignored output failure")
+	}
+}
+
+func TestCacheListEscapesTerminalControls(t *testing.T) {
+	t.Parallel()
+	store := &fakeCacheStore{listedEntries: []cache.Entry{{Key: "key\x1b[31m\n", AccessKey: "access\r\t\u009b"}}}
+	deps := runDeps{newCacheStore: func(context.Context, string) (credentialCache, error) { return store, nil }}
+	var out, stderr strings.Builder
+	if code := runWithDeps([]string{"--cache-list"}, nil, &out, &stderr, deps); code != 0 {
+		t.Fatalf("list failed: %d", code)
+	}
+	if strings.ContainsAny(out.String(), "\x1b\r\u009b") || strings.Count(out.String(), "\n") != 1 || strings.Count(out.String(), "\t") != 3 {
+		t.Fatalf("unsanitized metadata: %q", out.String())
 	}
 }
