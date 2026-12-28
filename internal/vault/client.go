@@ -33,25 +33,29 @@ type ClientConfig struct {
 	SkipVerify       bool
 	ClientTimeout    time.Duration
 	DisableRedirects bool
+	RedirectOrigins  RedirectOrigins
 	TLSServerName    string
 	ClientCertPath   string
 	ClientKeyPath    string
 }
 
 type Client struct {
-	addr             string
-	token            string
-	namespace        string
-	httpClient       *http.Client
-	now              func() time.Time
-	disableRedirects bool
+	addr              string
+	token             string
+	namespace         string
+	httpClient        *http.Client
+	crossOriginClient *http.Client
+	now               func() time.Time
+	disableRedirects  bool
+	redirectOrigins   RedirectOrigins
 }
 
 type AWSCredentials struct {
-	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
-	Expiration      *string
+	AccessKeyID         string
+	SecretAccessKey     string
+	SessionToken        string
+	Expiration          *string
+	CrossOriginRedirect bool
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
@@ -94,21 +98,36 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		timeout = defaultRequestTimeout
 	}
 
-	return &Client{
-		addr:             strings.TrimRight(cfg.Addr, "/"),
-		token:            cfg.Token,
-		namespace:        cfg.Namespace,
-		disableRedirects: cfg.DisableRedirects,
-		httpClient: &http.Client{
-			Transport: transport,
-			Timeout:   timeout,
-			// Redirects are handled explicitly below, matching Vault's single-hop
-			// policy while keeping net/http's automatic redirect handling disabled.
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+	httpClient := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
-		now: time.Now,
+	}
+	crossOriginClient := httpClient
+	if cfg.SkipVerify {
+		crossOriginClient = nil
+	} else if cfg.TLSServerName != "" && len(cfg.RedirectOrigins) != 0 {
+		// A hostname override for the initial URL must not authenticate a
+		// different origin. Verify that origin against its own hostname.
+		redirectTransport := transport.Clone()
+		redirectTransport.TLSClientConfig.ServerName = ""
+		crossOriginClient = &http.Client{
+			Transport:     redirectTransport,
+			Timeout:       timeout,
+			CheckRedirect: httpClient.CheckRedirect,
+		}
+	}
+	return &Client{
+		addr:              strings.TrimRight(cfg.Addr, "/"),
+		token:             cfg.Token,
+		namespace:         cfg.Namespace,
+		httpClient:        httpClient,
+		crossOriginClient: crossOriginClient,
+		disableRedirects:  cfg.DisableRedirects,
+		redirectOrigins:   cfg.RedirectOrigins,
+		now:               time.Now,
 	}, nil
 }
 
@@ -144,14 +163,14 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 		req.Header.Set("X-Vault-Namespace", c.namespace)
 	}
 
-	// Vault follows one 301/302/307 redirect, preserving authentication and
-	// namespace headers, and refuses an HTTPS protocol downgrade. The HTTP
-	// client itself must not follow additional redirects.
+	// Authenticated redirects stay on the original origin unless the operator
+	// explicitly trusts a verified HTTPS destination.
 	started := c.now().UTC()
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("request vault aws credentials: %w", err)
 	}
+	crossOrigin := false
 	if !c.disableRedirects && (resp.StatusCode == 301 || resp.StatusCode == 302 || resp.StatusCode == 307) {
 		target, locationErr := resp.Location()
 		_ = resp.Body.Close()
@@ -164,12 +183,28 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 		if target.User != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.Fragment != "" {
 			return AWSCredentials{}, errors.New("vault redirect has an unsafe target URL")
 		}
+		sourceOrigin, sourceOK := originOf(req.URL)
+		destinationOrigin, destinationOK := originOf(target)
+		if !sourceOK || !destinationOK {
+			return AWSCredentials{}, errors.New("vault redirect has an invalid origin")
+		}
+		redirectClient := c.httpClient
+		crossOrigin = sourceOrigin != destinationOrigin
+		if crossOrigin {
+			if _, trusted := c.redirectOrigins[destinationOrigin]; !trusted || c.crossOriginClient == nil {
+				return AWSCredentials{}, errors.New("vault redirect to another origin requires an allowlisted HTTPS origin and TLS verification")
+			}
+			redirectClient = c.crossOriginClient
+		}
 		redirected := req.Clone(ctx)
 		redirected.URL = target
 		redirected.Host = target.Host
-		resp, err = c.httpClient.Do(redirected)
+		resp, err = redirectClient.Do(redirected)
 		if err != nil {
-			return AWSCredentials{}, fmt.Errorf("follow vault redirect: %w", err)
+			if ctx.Err() != nil {
+				return AWSCredentials{}, fmt.Errorf("follow vault redirect: %w", ctx.Err())
+			}
+			return AWSCredentials{}, errors.New("vault redirect request failed")
 		}
 	}
 	defer resp.Body.Close()
@@ -210,9 +245,10 @@ func (c *Client) GetAWSCredentials(ctx context.Context, mount, role, credentialT
 	// endpoint; the endpoint alone does not imply a session token is required.
 
 	creds := AWSCredentials{
-		AccessKeyID:     payload.Data.AccessKey,
-		SecretAccessKey: payload.Data.SecretKey,
-		SessionToken:    payload.Data.SecurityToken,
+		AccessKeyID:         payload.Data.AccessKey,
+		SecretAccessKey:     payload.Data.SecretKey,
+		SessionToken:        payload.Data.SecurityToken,
+		CrossOriginRedirect: crossOrigin,
 	}
 	if payload.LeaseDuration < 0 || (creds.SessionToken != "" && payload.LeaseDuration == 0) {
 		return AWSCredentials{}, errors.New("vault response has no usable credential lease duration")

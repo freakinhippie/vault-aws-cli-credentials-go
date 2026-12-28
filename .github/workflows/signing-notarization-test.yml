@@ -14,7 +14,9 @@ permissions:
 
 jobs:
   signing-notarization-test:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
+    environment: apple-signing-test
     steps:
       - name: Checkout target ref
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -26,7 +28,7 @@ jobs:
       - name: Require target commit to be on main before accessing signing secrets
         run: |
           set -euo pipefail
-          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git show-ref --verify --quiet refs/remotes/origin/main
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
 
       - name: Setup Go
@@ -78,6 +80,7 @@ jobs:
           echo "::add-mask::$KEYCHAIN_PASSWORD"
           umask 077
           CERT_PATH="$RUNNER_TEMP/developer_id_test.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
 
           echo "APPLE_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           echo "$APPLE_DEVELOPER_ID_CERT_P12_B64" | base64 --decode > "$CERT_PATH"
@@ -88,9 +91,8 @@ jobs:
           security import "$CERT_PATH" \
             -k "$KEYCHAIN_PATH" \
             -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security \
-            -T /usr/bin/xcrun
+            -T /usr/bin/codesign
+          rm -f "$CERT_PATH"
           security set-key-partition-list \
             -S apple-tool:,apple:,codesign: \
             -s \
@@ -131,7 +133,7 @@ jobs:
           APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
           APPLE_NOTARY_KEY_PATH: ${{ env.APPLE_NOTARY_KEY_PATH }}
-        run: goreleaser release --snapshot --clean --skip=publish --skip=announce --skip=chocolatey
+        run: goreleaser release --snapshot --clean --skip=publish --skip=announce --skip=chocolatey --skip=homebrew
 
       - name: Cleanup temporary keychain and build artifacts
         if: always()

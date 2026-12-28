@@ -397,6 +397,9 @@ func TestCacheKeysIsolateLoginAndExactRequest(t *testing.T) {
 	if a == b || strings.Contains(a, "private-token") || strings.Contains(b, "private-token") {
 		t.Fatal("cache key did not safely isolate Vault logins")
 	}
+	if !strings.Contains(a, ".v3-") {
+		t.Fatal("cache entry must use the policy version that rejects legacy redirected results")
+	}
 	if a == BuildKey("https://vault.example", "", "aws", "role", "sts", "1h") {
 		t.Fatal("legacy cache key reused")
 	}

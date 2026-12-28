@@ -94,10 +94,10 @@ homebrew_casks:
     ids:
       - vaultcreds-archives
     repository:
-      owner: freakinhippie
-      name: homebrew-tap
+      owner: "{{ .Env.HOMEBREW_TAP_OWNER }}"
+      name: "{{ .Env.HOMEBREW_TAP_NAME }}"
       git:
-        url: "ssh://git@github.com/freakinhippie/homebrew-tap.git"
+        url: "ssh://git@github.com/{{ .Env.HOMEBREW_TAP_OWNER }}/{{ .Env.HOMEBREW_TAP_NAME }}.git"
         private_key: "{{ .Env.HOMEBREW_TAP_SSH_KEY }}"
     homepage: "https://github.com/freakinhippie/vault-aws-cli-credentials-go"
     description: "Vault AWS CLI/SDK external credential process helper"

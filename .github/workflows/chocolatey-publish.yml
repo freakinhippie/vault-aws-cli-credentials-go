@@ -2,12 +2,16 @@ name: Chocolatey Publish
 
 on:
   release:
-    types:
-      - published
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to publish (for example v1.2.3)
+        description: Published release tag (for example v1.2.3)
         required: true
         type: string
 
@@ -15,11 +19,9 @@ permissions:
   contents: read
 
 jobs:
-  publish-chocolatey:
+  package:
+    if: github.event_name != 'release' || github.event.release.prerelease == false
     runs-on: windows-latest
-    env:
-      PACKAGE_ID: vaultcreds
-      CHOCOLATEY_SOURCE: https://push.chocolatey.org/
     steps:
       - name: Resolve tag
         id: tag
@@ -29,116 +31,81 @@ jobs:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if ($env:EVENT_NAME -eq "release") {
+          if ($env:EVENT_NAME -eq 'release') {
             $tag = $env:RELEASE_TAG
           } else {
             $tag = $env:INPUT_TAG
           }
-          if (-not $tag -or $tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
-            throw "Tag must match vX.Y.Z"
+          if (-not $tag -or $tag -cnotmatch '\Av[0-9]+\.[0-9]+\.[0-9]+\z') {
+            throw 'Tag must match vX.Y.Z'
           }
-          $version = $tag.TrimStart('v')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$($tag.Substring(1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Verify Chocolatey API key
+      - name: Checkout packaging script
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download published release assets
         shell: pwsh
         env:
-          CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
-        run: |
-          if (-not $env:CHOCOLATEY_API_KEY) {
-            throw "Missing CHOCOLATEY_API_KEY repository secret"
-          }
-
-      - name: Build Chocolatey package from release assets
-        id: build
-        shell: pwsh
-        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
           TAG: ${{ steps.tag.outputs.tag }}
           VERSION: ${{ steps.tag.outputs.version }}
-          REPOSITORY: ${{ github.repository }}
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $assetName = "vaultcreds_${env:VERSION}_windows_x86_64.zip"
-          $baseUrl = "https://github.com/$env:REPOSITORY/releases/download/$env:TAG"
-          $zipUrl = "$baseUrl/$assetName"
-          $checksumsUrl = "$baseUrl/checksums.txt"
-          $releaseNotesUrl = "https://github.com/$env:REPOSITORY/releases/tag/$env:TAG"
-          $projectUrl = "https://github.com/$env:REPOSITORY"
-
-          $checksumsPath = Join-Path $env:RUNNER_TEMP "checksums.txt"
-          Invoke-WebRequest -Uri $checksumsUrl -OutFile $checksumsPath
-
-          $pattern = '^([a-fA-F0-9]{64})\s+\*?' + [Regex]::Escape($assetName) + '$'
-          $lines = @(Get-Content $checksumsPath | Where-Object { $_ -cmatch $pattern })
-          if ($lines.Count -ne 1) {
-            throw "Could not find checksum entry for $assetName in checksums.txt"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $release = gh release view $env:TAG --repo $env:GITHUB_REPOSITORY --json tagName,isDraft,isPrerelease |
+            ConvertFrom-Json
+          if ($release.tagName -cne $env:TAG -or $release.isDraft -ne $false -or $release.isPrerelease -ne $false) {
+            throw 'Chocolatey packaging requires a published stable release'
           }
-          $checksum = ($lines[0] -split '\s+')[0].Trim()
-          if (-not $checksum) {
-            throw "Parsed checksum was empty for $assetName"
-          }
+          $assetDir = Join-Path $env:RUNNER_TEMP 'vaultcreds-release'
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir $assetDir `
+            --pattern "vaultcreds_${env:VERSION}_windows_x86_64.zip" --pattern 'checksums.txt'
 
-          $pkgRoot = Join-Path $env:RUNNER_TEMP "choco\$env:PACKAGE_ID"
-          $toolsDir = Join-Path $pkgRoot "tools"
-          New-Item -ItemType Directory -Path $toolsDir -Force | Out-Null
+      - name: Pack and test Chocolatey package
+        id: pack
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: ./.github/scripts/pack-chocolatey.ps1 -Version $env:VERSION
 
-          $nuspecPath = Join-Path $pkgRoot "$env:PACKAGE_ID.nuspec"
-          @"
-          <?xml version="1.0" encoding="utf-8"?>
-          <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
-            <metadata>
-              <id>$env:PACKAGE_ID</id>
-              <version>$env:VERSION</version>
-              <title>Vault AWS CLI/SDK Credentials Helper</title>
-              <authors>Vault AWS Credentials Helper Maintainers</authors>
-              <projectUrl>$projectUrl</projectUrl>
-              <licenseUrl>$projectUrl/blob/main/LICENSE</licenseUrl>
-              <requireLicenseAcceptance>false</requireLicenseAcceptance>
-              <projectSourceUrl>$projectUrl</projectSourceUrl>
-              <docsUrl>$projectUrl#readme</docsUrl>
-              <bugTrackerUrl>$projectUrl/issues</bugTrackerUrl>
-              <tags>vault aws credentials</tags>
-              <summary>Vault AWS CLI/SDK external credential process helper</summary>
-              <description>Fetches short-lived AWS credentials from Vault/OpenBao for use with AWS CLI/SDK credential_process.</description>
-              <releaseNotes>$releaseNotesUrl</releaseNotes>
-            </metadata>
-          </package>
-          "@ | Out-File -FilePath $nuspecPath -Encoding utf8
+      - name: Upload Chocolatey package
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: chocolatey-package
+          path: ${{ steps.pack.outputs.nupkg }}
+          if-no-files-found: error
+          overwrite: true
 
-          $installScriptPath = Join-Path $toolsDir "chocolateyinstall.ps1"
-          @"
-          `$ErrorActionPreference = 'Stop'
-
-          `$packageName = '$env:PACKAGE_ID'
-          `$toolsDir = Split-Path -Parent `$MyInvocation.MyCommand.Definition
-
-          `$packageArgs = @{
-            packageName   = `$packageName
-            unzipLocation = `$toolsDir
-            url64bit      = '$zipUrl'
-            checksum64    = '$checksum'
-            checksumType64 = 'sha256'
-          }
-
-          Install-ChocolateyZipPackage @packageArgs
-          "@ | Out-File -FilePath $installScriptPath -Encoding utf8
-
-          $outDir = Join-Path $env:RUNNER_TEMP "choco\out"
-          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
-          choco pack $nuspecPath --outputdirectory $outDir
-
-          $nupkg = Get-ChildItem -Path $outDir -Filter "$env:PACKAGE_ID.$env:VERSION.nupkg" | Select-Object -First 1
-          if (-not $nupkg) {
-            throw "Unable to find generated Chocolatey package"
-          }
-          "nupkg=$($nupkg.FullName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+  publish-chocolatey:
+    needs: package
+    if: toJSON(github.event.repository.private) == 'false' && vars.CHOCOLATEY_PUBLISH_ENABLED == 'true'
+    runs-on: windows-latest
+    environment: chocolatey-production
+    permissions: {}
+    steps:
+      - name: Download verified Chocolatey package
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: chocolatey-package
+          path: packages
 
       - name: Publish package to Chocolatey
         shell: pwsh
         env:
           CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
-          NUPKG: ${{ steps.build.outputs.nupkg }}
         run: |
-          choco push "$env:NUPKG" --source "$env:CHOCOLATEY_SOURCE" --api-key "$env:CHOCOLATEY_API_KEY"
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not $env:CHOCOLATEY_API_KEY) {
+            throw 'Missing CHOCOLATEY_API_KEY in the Chocolatey production environment'
+          }
+          $packages = @(Get-ChildItem -LiteralPath packages -File -Filter 'vaultcreds.*.nupkg')
+          if ($packages.Count -ne 1) {
+            throw 'Expected exactly one verified Chocolatey package'
+          }
+          choco push $packages[0].FullName --source 'https://push.chocolatey.org/' --api-key $env:CHOCOLATEY_API_KEY

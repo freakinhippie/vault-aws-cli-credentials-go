@@ -72,7 +72,8 @@ Flags:
 Additional Vault env vars:
   VAULT_TOKEN, VAULT_TOKEN_HELPER, VAULT_NAMESPACE, VAULT_SKIP_VERIFY,
   VAULT_TLS_SERVER_NAME, VAULT_CLIENT_CERT, VAULT_CLIENT_KEY,
-  VAULT_DISABLE_REDIRECTS, VAULT_CLIENT_TIMEOUT (seconds or Go duration, default 60s)
+  VAULT_DISABLE_REDIRECTS, VAULT_CLIENT_TIMEOUT (seconds or Go duration, default 60s),
+  VAULTCREDS_VAULT_REDIRECT_ORIGINS (comma-separated trusted HTTPS origins)
 
 Examples (AWS shared config):
   credential_process = {{ .BinaryPath }} --vault-addr=https://vault.example.com:8200 --role=dev-role
@@ -93,6 +94,7 @@ type Config struct {
 	VaultTokenHelper         string
 	VaultSkipVerify          bool
 	VaultDisableRedirects    bool
+	VaultRedirectOrigins     vault.RedirectOrigins
 	VaultTLSServerName       string
 	VaultClientCert          string
 	VaultClientKey           string
@@ -322,6 +324,9 @@ func Load(args []string, environ []string) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.VaultDisableRedirects, err = envBool("VAULT_DISABLE_REDIRECTS", nil); err != nil {
+		return Config{}, err
+	}
+	if cfg.VaultRedirectOrigins, err = vault.ParseRedirectOrigins(env["VAULTCREDS_VAULT_REDIRECT_ORIGINS"]); err != nil {
 		return Config{}, err
 	}
 	switch {

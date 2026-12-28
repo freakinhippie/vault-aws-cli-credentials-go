@@ -25,7 +25,7 @@ From Chocolatey:
 choco install vaultcreds
 ```
 
-Chocolatey packages are published by a dedicated Windows GitHub Actions workflow after each GitHub release is published.
+Chocolatey packages are published by a dedicated Windows GitHub Actions job after a stable public release.
 
 From release artifacts: download the package for your OS/architecture and place `vaultcreds` on your `PATH`.
 
@@ -69,15 +69,20 @@ Additional Vault variables honored:
 - `VAULT_CLIENT_TIMEOUT` (seconds or Go duration such as `90s`; default 60s)
 - `VAULT_CONFIG_PATH` (overrides the `~/.vault` CLI config used to discover `token_helper`)
 - `VAULT_DISABLE_REDIRECTS` (default `false`)
+- `VAULTCREDS_VAULT_REDIRECT_ORIGINS` (comma-separated trusted HTTPS origins for Vault HA)
 
 Custom CA settings replace system trust roots; `VAULT_CACERT` takes precedence
 over `VAULT_CAPATH`, matching the Vault CLI. Vault URLs must be absolute HTTP(S)
 URLs without embedded credentials, query strings, or fragments.
 
-HTTP redirects mirror the Vault client: one redirect for status 301, 302, or 307,
-including a change of host, with authentication and namespace headers preserved.
-HTTPS-to-HTTP downgrades and further redirects are refused. Set
-`VAULT_DISABLE_REDIRECTS=true` to refuse all redirects.
+The client follows one Vault redirect for status 301, 302, or 307 to the same
+scheme, host, and port. For Vault HA deployments that redirect to another
+origin, set `VAULTCREDS_VAULT_REDIRECT_ORIGINS` to exact HTTPS origins such as
+`https://vault-a.example.com:8200,https://vault-b.example.com:8200`. The
+destination uses TLS certificate verification for its own hostname. Each
+allowed redirect preserves the Vault token and namespace. Set
+`VAULT_DISABLE_REDIRECTS=true` to refuse all redirects. With
+`VAULT_SKIP_VERIFY=true`, redirects are limited to the original origin.
 
 TTL accepts integer seconds, Go durations such as `1h30m`, and day/week extensions
 such as `1d12h` or `1w`. Extensions are converted to Go durations before sending

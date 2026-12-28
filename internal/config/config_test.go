@@ -496,6 +496,25 @@ func TestLoadVaultDisableRedirects(t *testing.T) {
 	}
 }
 
+func TestLoadVaultRedirectOrigins(t *testing.T) {
+	args := []string{"--role=r", "--vault-addr=https://v", "--validate-config"}
+	const key = "VAULTCREDS_VAULT_REDIRECT_ORIGINS="
+	cfg, err := Load(args, []string{key + "https://ACTIVE.example:443, https://active.example, https://[::1]:8200/, https://[0:0:0:0:0:0:0:1]:8200"})
+	if err != nil || len(cfg.VaultRedirectOrigins) != 2 {
+		t.Fatalf("expected two distinct origins, got %v (%v)", cfg.VaultRedirectOrigins, err)
+	}
+	for _, bad := range []string{
+		"http://active.example", "https://active.example/path", "https://active.example:65536",
+		"https://active.example:", "https://active.example,", "https://active.example#",
+		"https://user:PRIVATE@active.example", "https://active.example?token=PRIVATE",
+	} {
+		_, err := Load(args, []string{key + bad})
+		if err == nil || strings.Contains(err.Error(), "PRIVATE") {
+			t.Fatalf("incorrect validation for invalid origin: %v", err)
+		}
+	}
+}
+
 func TestLoadVaultTLSIdentity(t *testing.T) {
 	t.Parallel()
 	env := []string{"VAULT_ADDR=https://vault.example", "VAULTCREDS_ROLE=role", "VAULT_TLS_SERVER_NAME=vault.internal", "VAULT_CLIENT_CERT=client.pem", "VAULT_CLIENT_KEY=client.key"}

@@ -212,6 +212,7 @@ vaultcreds --cache-keyring-recovery-help
 - Cached credentials honor expiration. Near-expiry entries (within one minute) are treated as misses.
 - Different Vault tokens or addr/namespace/mount/role/type/TTL combinations generate different cache keys.
 - Cache hits do not contact Vault to revalidate the same token. Disable caching when immediate policy or token-revocation enforcement is required.
-- Old entries are not deleted automatically. Purge them with `--cache-purge-all` in each scope/backend where caching was previously used. Purging removes local entries; it does not revoke AWS credentials.
-- Cache key format is path-like for readability: `{vault_fqdn[:port]}/[{namespace}/]{mount}/{type}/{role}/{ttl}.v2-{sha256}`.
+- Credentials from cross-origin Vault redirects bypass cache writes, including when scoped with STS. Existing v2 keys miss after upgrading to v3.
+- Use `--cache-purge-all` in each previously used scope or backend to remove older local entries. Issued AWS sessions retain their AWS-managed lifetime.
+- Cache keys use the format `{vault_fqdn[:port]}/[{namespace}/]{mount}/{type}/{role}/{ttl}.v3-{sha256}`.
 - Caching is optional and safe to enable incrementally per profile or environment.

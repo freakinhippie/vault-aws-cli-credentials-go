@@ -111,6 +111,49 @@ func TestRunScopesFinalCredentialsAndCache(t *testing.T) {
 	}
 }
 
+func TestCrossOriginVaultCredentialsBypassCacheWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{name: "unscoped", want: "PARENT"},
+		{name: "scoped", args: []string{"--scope-duration=15m", "--sts-region=us-east-1"}, want: "CHILD"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			expiry := time.Now().Add(time.Hour)
+			formattedExpiry := expiry.Format(time.RFC3339)
+			store := &fakeCacheStore{}
+			deps := runDeps{
+				newTokenResolver: func() tokenResolver { return &fakeTokenResolver{token: "vault-login"} },
+				newCacheStore:    func(context.Context, string) (credentialCache, error) { return store, nil },
+				newVaultClient: func(vault.ClientConfig) (vaultClient, error) {
+					return fakeVaultClient{creds: vault.AWSCredentials{
+						AccessKeyID: "PARENT", SecretAccessKey: "parent-secret", SessionToken: "parent-token",
+						Expiration: &formattedExpiry, CrossOriginRedirect: true,
+					}}, nil
+				},
+				newSTSClient: func() scopedCredentialClient {
+					return scopedIssuerFunc(func(context.Context, sts.SourceCredentials, sts.ScopeRequest) (sts.ScopedCredentials, error) {
+						return sts.ScopedCredentials{
+							AccessKeyID: "CHILD", SecretAccessKey: "child-secret", SessionToken: "child-token", Expiration: expiry,
+						}, nil
+					})
+				},
+			}
+			var stdout, stderr strings.Builder
+			args := append([]string{"--cache"}, tc.args...)
+			if rc := runWithDeps(args, baseEnv(), &stdout, &stderr, deps); rc != 0 || store.saveInvoked {
+				t.Fatalf("exit=%d cache write=%v stderr=%q", rc, store.saveInvoked, stderr.String())
+			}
+			var output awscred.ProcessOutput
+			if err := json.Unmarshal([]byte(stdout.String()), &output); err != nil || output.AccessKeyID != tc.want {
+				t.Fatalf("expected %s credentials on stdout, error=%v", tc.want, err)
+			}
+		})
+	}
+}
+
 func TestRunScopeFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name, parentToken, want string

@@ -175,6 +175,7 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		SkipVerify:       cfg.VaultSkipVerify,
 		ClientTimeout:    cfg.ClientTimeout,
 		DisableRedirects: cfg.VaultDisableRedirects,
+		RedirectOrigins:  cfg.VaultRedirectOrigins,
 		TLSServerName:    cfg.VaultTLSServerName,
 		ClientCertPath:   cfg.VaultClientCert,
 		ClientKeyPath:    cfg.VaultClientKey,
@@ -190,6 +191,9 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		return 1
 	}
 
+	// A response from a second origin must not be reused as a response from
+	// the configured Vault address, even after STS scoping.
+	cacheable := !creds.CrossOriginRedirect
 	if scoping {
 		if creds.SessionToken == "" {
 			_, _ = fmt.Fprintln(stderr, "STS request error: scoping requires temporary AWS credentials from Vault")
@@ -218,7 +222,7 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		}
 	}
 
-	if credentialCache != nil && creds.Expiration != nil {
+	if credentialCache != nil && cacheable && creds.Expiration != nil {
 		if err := credentialCache.Save(cacheKey, cache.CachedCredentials{
 			AccessKeyID:     creds.AccessKeyID,
 			SecretAccessKey: creds.SecretAccessKey,
