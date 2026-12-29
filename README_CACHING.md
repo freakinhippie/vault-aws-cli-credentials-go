@@ -9,7 +9,7 @@ This document explains how to enable and operate `vaultcreds` credential caching
   - `--cache`
   - `VAULTCREDS_CACHE_CREDENTIALS=true`
   - `cache=true` or `cache_credentials=true` in a config file
-- Cache entries are stored in OS secure storage and keyed by Vault context (`vault_addr`, namespace, mount, role, credential type, TTL).
+- Cache entries are stored in OS secure storage and keyed by Vault context (`vault_addr`, namespace, mount, role, credential type, TTL) and the current Vault token. Only a digest represents the token in cache metadata.
 - Entry names are human-readable and include Vault context across all supported cache backends (Linux Secret Service, macOS Keychain, Windows Credential Manager), so entries are identifiable at a glance.
 - `vaultcreds` never writes plaintext AWS credentials to disk.
 - If secure storage is unavailable, `vaultcreds` logs a warning and continues without caching.
@@ -42,7 +42,7 @@ Requirements (Secret Service):
 
 - A running user D-Bus session (`DBUS_SESSION_BUS_ADDRESS` is set).
 - A Secret Service provider running in that session.
-- An unlocked keyring/collection for writes and reads.
+- An unlocked `vaultcreds` collection for writes and reads. Collection creation is attempted only without prompting; when setup requires interaction, another secure backend is selected.
 
 Desktop sessions typically satisfy this automatically after login.
 
@@ -65,7 +65,9 @@ The default scope is `session`, shared by credential helper processes that inher
 the same Linux session keyring. Separate login/SSH sessions may have separate caches.
 For cross-session sharing under the same user, `user` and `usersession` are also
 supported. Process/thread scopes are rejected because separate credential helper
-invocations could not reuse their entries.
+invocations could not reuse their entries. Named keyrings and credential keys grant
+permissions only to the owning UID. New payloads are staged in the worker's private
+process keyring before becoming visible in the shared cache.
 
 Configure the scope using any of:
 
@@ -100,8 +102,10 @@ processes over anonymous pipes and are never written to plaintext files.
 
 Credentials without a future expiration are fetched normally and are not cached.
 Legacy entries without expiration and malformed entries can be removed with
-`--cache-purge-expired`. Cache keys now use a length-prefixed hash and preserve
-case-sensitive URL paths. Older keys will miss after upgrading; remove leftover
+`--cache-purge-expired`. Cache keys use full SHA-256 digests and preserve the exact namespace and request
+path fields. They include a digest of the current Vault token. Token resolution
+therefore runs before every cache lookup. A different token or no token cannot
+reuse the previous login's cache. Older keys will miss after upgrading; remove leftover
 entries using the cache maintenance commands. Unprefixed entries from the pending
 `pass` implementation are deliberately outside the new maintenance namespace.
 
@@ -132,7 +136,9 @@ change requiring validation of storage, permissions, and cache compatibility.
 
 - Run `vaultcreds` in the target user context, not as a different user.
 - Ensure the login keychain is available/unlocked for non-interactive jobs.
-- If keychain access prompts appear, pre-authorize the binary and rerun.
+- Keychain interaction is disabled in the cache worker. A locked keychain or an
+  existing ACL requiring consent causes caching to be disabled for that call.
+  New items trust the invoking application and remain local to the device.
 
 If Keychain access is unavailable, `vaultcreds` logs a cache warning and continues without caching.
 
@@ -204,6 +210,9 @@ vaultcreds --cache-keyring-recovery-help
 ## Operational Notes
 
 - Cached credentials honor expiration. Near-expiry entries (within one minute) are treated as misses.
-- Different Vault addr/namespace/mount/role/type/TTL combinations generate different cache keys.
-- Cache key format is path-like for readability: `{vault_fqdn[:port]}/[{namespace}/]{mount}/{type}/{role}/{ttl}.{hex}`.
+- Different Vault tokens or addr/namespace/mount/role/type/TTL combinations generate different cache keys.
+- Cache hits do not contact Vault to revalidate the same token. Disable caching when immediate policy or token-revocation enforcement is required.
+- Credentials from cross-origin Vault redirects bypass cache writes, including when scoped with STS. Existing v2 keys miss after upgrading to v3.
+- Use `--cache-purge-all` in each previously used scope or backend to remove older local entries. Issued AWS sessions retain their AWS-managed lifetime.
+- Cache keys use the format `{vault_fqdn[:port]}/[{namespace}/]{mount}/{type}/{role}/{ttl}.v3-{sha256}`.
 - Caching is optional and safe to enable incrementally per profile or environment.

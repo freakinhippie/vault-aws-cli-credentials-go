@@ -136,6 +136,9 @@ func TestDefaultKeyringConfigForOS(t *testing.T) {
 			if cfg.ServiceName != serviceName {
 				t.Fatalf("expected service name %q, got %q", serviceName, cfg.ServiceName)
 			}
+			if !cfg.KeychainTrustApplication || !cfg.KeychainAccessibleWhenUnlocked || cfg.KeychainSynchronizable {
+				t.Fatal("Keychain must trust only the invoking app, require an unlocked device, and stay local")
+			}
 			if len(cfg.AllowedBackends) != len(tt.wantAllowed) {
 				t.Fatalf("expected allowed backends %#v, got %#v", tt.wantAllowed, cfg.AllowedBackends)
 			}

@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
-	"strings"
 	"time"
 )
 
@@ -19,8 +18,8 @@ func Command(ctx context.Context, name string, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// Run captures output without allowing a helper to exhaust memory. Stderr is
-// retained only up to stderrLimit and is included in errors, never stdout.
+// Run captures output without allowing a helper to exhaust memory. Helper
+// stderr is never included in errors: diagnostic output may contain secrets.
 func Run(ctx context.Context, cmd *exec.Cmd, stdoutLimit, stderrLimit int) ([]byte, error) {
 	stdout := &limitedBuffer{limit: stdoutLimit}
 	stderr := &limitedBuffer{limit: stderrLimit}
@@ -30,9 +29,6 @@ func Run(ctx context.Context, cmd *exec.Cmd, stdoutLimit, stderrLimit int) ([]by
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		if message := strings.TrimSpace(stderr.String()); message != "" {
-			return nil, fmt.Errorf("%w: %s", err, message)
-		}
 		return nil, err
 	}
 	if stdout.truncated {

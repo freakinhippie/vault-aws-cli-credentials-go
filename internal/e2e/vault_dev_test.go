@@ -18,6 +18,8 @@ import (
 	"time"
 )
 
+const testScopePolicy = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/*"}]}`
+
 // requireTool skips a test when a prerequisite binary is missing, but fails
 // (instead of silently skipping) when the run is marked as requiring it, so
 // CI cannot go green while the whole e2e suite never executed.
@@ -92,7 +94,7 @@ func TestVaultCredsWithVaultDevSTS(t *testing.T) {
 		"VAULT_ADDR="+addr,
 		"VAULT_TOKEN=root",
 	)
-	out, err := cmd.CombinedOutput()
+	out, err := credentialProcessOutput(cmd)
 	if err != nil {
 		t.Fatalf("run vaultcreds: %v\noutput: %s", err, string(out))
 	}
@@ -107,6 +109,34 @@ func TestVaultCredsWithVaultDevSTS(t *testing.T) {
 
 	if aws.ActionCount("GetFederationToken") == 0 && aws.ActionCount("AssumeRole") == 0 {
 		t.Fatalf("mock STS never received credential issuance action; counts=%v", aws.Counts())
+	}
+
+	policyPath := filepath.Join(t.TempDir(), "scope.json")
+	if err := os.WriteFile(policyPath, []byte(testScopePolicy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scoped := exec.Command("go", "run", "./cmd/vaultcreds", "--mount=aws", "--role=dev-role", "--type=creds",
+		"--sts-region=us-east-1", "--sts-endpoint="+aws.URL(), "--scope-down-policy="+policyPath, "--scope-duration=15m")
+	scoped.Dir = repoRoot
+	scoped.Env = cmd.Env
+	out, err = credentialProcessOutput(scoped)
+	if err != nil {
+		t.Fatalf("run vaultcreds with scoping: %v\noutput: %s", err, out)
+	}
+	var child struct {
+		AccessKeyID  string `json:"AccessKeyId"`
+		SessionToken string
+		Expiration   time.Time
+	}
+	if err := json.Unmarshal(out, &child); err != nil {
+		t.Fatalf("parse scoped credential output: %v", err)
+	}
+	if child.AccessKeyID != "ASIASCOPEDEXAMPLE" || child.SessionToken != "scoped-session-token" ||
+		!child.Expiration.After(time.Now()) || child.Expiration.After(time.Now().Add(15*time.Minute)) {
+		t.Fatalf("unexpected scoped credentials: %+v", child)
+	}
+	if aws.ActionCount("GetScopedCredentials") != 1 {
+		t.Fatalf("expected one scoping request, got %v", aws.Counts())
 	}
 }
 
@@ -165,7 +195,7 @@ func TestVaultCredsWithVaultDevCreds(t *testing.T) {
 			"VAULT_ADDR="+addr,
 			"VAULT_TOKEN=root",
 		)
-		out, err := cmd.CombinedOutput()
+		out, err := credentialProcessOutput(cmd)
 		if err != nil {
 			t.Fatalf("run vaultcreds: %v\noutput: %s", err, string(out))
 		}
@@ -221,7 +251,7 @@ func TestVaultCredsWithVaultConfigTLSSTS(t *testing.T) {
 	cmd := exec.Command("go", "run", "./cmd/vaultcreds", "--config", cfgPath)
 	cmd.Dir = repoRoot
 	cmd.Env = cleanVaultCredsEnv()
-	out, err := cmd.CombinedOutput()
+	out, err := credentialProcessOutput(cmd)
 	if err != nil {
 		t.Fatalf("run vaultcreds tls sts: %v\noutput: %s", err, string(out))
 	}
@@ -268,7 +298,7 @@ func TestVaultCredsWithVaultConfigTLSCreds(t *testing.T) {
 	cmd := exec.Command("go", "run", "./cmd/vaultcreds", "--config", cfgPath)
 	cmd.Dir = repoRoot
 	cmd.Env = cleanVaultCredsEnv()
-	out, err := cmd.CombinedOutput()
+	out, err := credentialProcessOutput(cmd)
 	if err != nil {
 		t.Fatalf("run vaultcreds tls creds: %v\noutput: %s", err, string(out))
 	}
@@ -484,6 +514,24 @@ func newAWSMockServer() *awsMock {
 
 		w.Header().Set("Content-Type", "text/xml")
 		switch action {
+		case "GetScopedCredentials":
+			if r.Header.Get("X-Amz-Security-Token") != "fakeSessionTokenForTestsOnly" ||
+				!strings.Contains(r.Header.Get("Authorization"), "Credential=ASIAFAKEACCESSKEY/") ||
+				r.FormValue("Policy") != testScopePolicy || r.FormValue("DurationSeconds") != "900" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`<ErrorResponse><Error><Code>InvalidSubjectCredentials</Code></Error></ErrorResponse>`))
+				return
+			}
+			_, _ = fmt.Fprintf(w, `<GetScopedCredentialsResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">
+  <GetScopedCredentialsResult>
+    <Credentials>
+      <AccessKeyId>ASIASCOPEDEXAMPLE</AccessKeyId>
+      <SecretAccessKey>scoped-secret-key</SecretAccessKey>
+      <SessionToken>scoped-session-token</SessionToken>
+      <Expiration>%s</Expiration>
+    </Credentials>
+  </GetScopedCredentialsResult>
+</GetScopedCredentialsResponse>`, time.Now().UTC().Add(15*time.Minute).Format(time.RFC3339))
 		case "GetCallerIdentity":
 			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
 <GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">

@@ -96,7 +96,7 @@ func (s *Store) Save(key string, creds CachedCredentials) error {
 	}
 	expiresAt, err := time.Parse(time.RFC3339, *creds.Expiration)
 	if err != nil {
-		return fmt.Errorf("invalid cache expiration: %w", err)
+		return errors.New("invalid cache expiration (want RFC3339)")
 	}
 	if !expiresAt.After(s.now().UTC()) {
 		return errors.New("refusing to cache credentials that are already expired")
@@ -210,16 +210,16 @@ func (s *Store) PurgeAll() (int, error) {
 
 // BuildKey derives a stable, human-readable cache key. The hashed source is
 // length-prefixed (so field boundaries cannot collide) and built from
-// normalized values (trailing slashes and the explicit "root" namespace do
-// not create duplicate entries for the same context).
+// normalized addresses. Namespace and credential path fields remain exact so
+// different requests cannot share cached credentials.
 func BuildKey(vaultAddr, namespace, mount, role, credentialType, ttl string) string {
 	fields := []string{
 		normalizeAddr(vaultAddr),
 		normalizeNamespace(namespace),
-		strings.TrimSpace(mount),
-		strings.TrimSpace(role),
-		strings.TrimSpace(credentialType),
-		strings.TrimSpace(ttl),
+		mount,
+		role,
+		credentialType,
+		ttl,
 	}
 	var hashed strings.Builder
 	for _, field := range fields {
@@ -239,7 +239,28 @@ func BuildKey(vaultAddr, namespace, mount, role, credentialType, ttl string) str
 		sanitizePathPart(role),
 		sanitizePathPart(ttl),
 	)
-	return fmt.Sprintf("%s.%s", strings.Join(parts, "/"), hex.EncodeToString(sum[:8]))
+	return fmt.Sprintf("%s.%s", strings.Join(parts, "/"), hex.EncodeToString(sum[:]))
+}
+
+// BuildTokenKey isolates cached credentials by the current Vault login. Only a
+// digest is stored in keyring metadata; the Vault token never leaves this process.
+// A scope adds a separate, length-prefixed digest while preserving existing keys
+// when the scope is omitted.
+func BuildTokenKey(vaultAddr, namespace, mount, role, credentialType, ttl, token string, scope ...string) string {
+	contextKey := BuildKey(vaultAddr, namespace, mount, role, credentialType, ttl)
+	// v2 entries could have come from cross-origin redirects.
+	sum := sha256.Sum256([]byte("vaultcreds-cache-v3\x00" + contextKey + "\x00" + token))
+	if len(scope) > 0 {
+		var hashed strings.Builder
+		hashed.WriteString("vaultcreds-cache-v3-scoped\x00")
+		hashed.Write(sum[:])
+		for _, field := range scope {
+			fmt.Fprintf(&hashed, "%d:%s;", len(field), field)
+		}
+		sum = sha256.Sum256([]byte(hashed.String()))
+	}
+	readable := contextKey[:strings.LastIndexByte(contextKey, '.')]
+	return readable + ".v3-" + hex.EncodeToString(sum[:])
 }
 
 func normalizeAddr(addr string) string {
@@ -262,10 +283,6 @@ func vaultHost(addr string) string {
 }
 
 func normalizeNamespace(ns string) string {
-	ns = strings.Trim(strings.TrimSpace(ns), "/")
-	if ns == "" || ns == "root" {
-		return ""
-	}
 	return ns
 }
 

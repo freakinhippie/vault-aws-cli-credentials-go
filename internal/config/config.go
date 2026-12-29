@@ -13,6 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/sts"
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/vault"
 )
 
 var ErrHelpRequested = errors.New("help requested")
@@ -50,6 +53,11 @@ Flags:
   -r, --role string          Vault role (env: VAULTCREDS_ROLE) [required]
   -t, --ttl string           Requested credential TTL (env: VAULTCREDS_TTL, default: 1h)
   -T, --type string          Credential type: sts or creds (env: VAULTCREDS_CREDENTIAL_TYPE, default: sts)
+      --scope-down-policy string  Path to an IAM policy JSON file (env: VAULTCREDS_SCOPE_DOWN_POLICY)
+      --scope-duration string     Scoped session duration (env: VAULTCREDS_SCOPE_DURATION)
+      --scope-description string  Scoped session description for CloudTrail (env: VAULTCREDS_SCOPE_DESCRIPTION)
+      --sts-region string         Regional STS signing region (env: VAULTCREDS_STS_REGION)
+      --sts-endpoint string       Optional STS endpoint override (env: VAULTCREDS_STS_ENDPOINT)
       --cache                Enable secure credential caching (env: VAULTCREDS_CACHE_CREDENTIALS)
       --cache-list           List cache entries
       --cache-purge string   Purge comma-separated cache key(s)
@@ -63,7 +71,9 @@ Flags:
 
 Additional Vault env vars:
   VAULT_TOKEN, VAULT_TOKEN_HELPER, VAULT_NAMESPACE, VAULT_SKIP_VERIFY,
-  VAULT_DISABLE_REDIRECTS, VAULT_CLIENT_TIMEOUT (seconds or Go duration, default 60s)
+  VAULT_TLS_SERVER_NAME, VAULT_CLIENT_CERT, VAULT_CLIENT_KEY,
+  VAULT_DISABLE_REDIRECTS, VAULT_CLIENT_TIMEOUT (seconds or Go duration, default 60s),
+  VAULTCREDS_VAULT_REDIRECT_ORIGINS (comma-separated trusted HTTPS origins)
 
 Examples (AWS shared config):
   credential_process = {{ .BinaryPath }} --vault-addr=https://vault.example.com:8200 --role=dev-role
@@ -84,11 +94,16 @@ type Config struct {
 	VaultTokenHelper         string
 	VaultSkipVerify          bool
 	VaultDisableRedirects    bool
+	VaultRedirectOrigins     vault.RedirectOrigins
+	VaultTLSServerName       string
+	VaultClientCert          string
+	VaultClientKey           string
 	CacheKeyctlScope         string
 	Mount                    string
 	Role                     string
 	TTL                      string
 	CredentialType           string
+	Scope                    sts.ScopeRequest
 	ClientTimeout            time.Duration
 	CacheCredentials         bool
 	CacheList                bool
@@ -112,6 +127,11 @@ type fileConfig struct {
 	Role             string
 	TTL              string
 	CredentialType   string
+	ScopePolicyPath  string
+	ScopeDuration    string
+	ScopeDescription string
+	STSRegion        string
+	STSEndpoint      string
 	CacheCredentials *bool
 	CacheKeyctlScope string
 }
@@ -134,6 +154,11 @@ func Load(args []string, environ []string) (Config, error) {
 		flagRole                     string
 		flagTTL                      string
 		flagType                     string
+		flagScopePolicy              string
+		flagScopeDuration            string
+		flagScopeDescription         string
+		flagSTSRegion                string
+		flagSTSEndpoint              string
 		flagCache                    bool
 		flagCacheList                bool
 		flagCachePurge               string
@@ -161,6 +186,11 @@ func Load(args []string, environ []string) (Config, error) {
 	fs.StringVar(&flagTTL, "ttl", "", "Credential TTL")
 	fs.StringVar(&flagType, "T", "", "Credential type (sts or creds)")
 	fs.StringVar(&flagType, "type", "", "Credential type (sts or creds)")
+	fs.StringVar(&flagScopePolicy, "scope-down-policy", "", "Path to an IAM policy JSON file")
+	fs.StringVar(&flagScopeDuration, "scope-duration", "", "Scoped session duration")
+	fs.StringVar(&flagScopeDescription, "scope-description", "", "Scoped session description for CloudTrail")
+	fs.StringVar(&flagSTSRegion, "sts-region", "", "Regional STS signing region")
+	fs.StringVar(&flagSTSEndpoint, "sts-endpoint", "", "Optional STS endpoint override")
 	fs.BoolVar(&flagCache, "cache", false, "Cache credentials in secure storage")
 	fs.StringVar(&flagCacheKeyctlScope, "cache-keyctl-scope", "", "Linux kernel keyring scope")
 	fs.BoolVar(&flagCacheList, "cache-list", false, "List cache entries")
@@ -257,6 +287,9 @@ func Load(args []string, environ []string) (Config, error) {
 	cfg.VaultNamespace = envOrFile(env, "VAULT_NAMESPACE", fc.VaultNamespace)
 	cfg.VaultToken = envOrFile(env, "VAULT_TOKEN", fc.VaultToken)
 	cfg.VaultTokenHelper = envOrFile(env, "VAULT_TOKEN_HELPER", fc.VaultTokenHelper)
+	cfg.VaultTLSServerName = env["VAULT_TLS_SERVER_NAME"]
+	cfg.VaultClientCert = env["VAULT_CLIENT_CERT"]
+	cfg.VaultClientKey = env["VAULT_CLIENT_KEY"]
 	if v := firstSeen(flagVaultCACert, seen, "C", "vault-cacert", env, "VAULT_CACERT", fc.VaultCACert, ""); v != "" {
 		expanded, err := expandHome(v)
 		if err != nil {
@@ -293,6 +326,9 @@ func Load(args []string, environ []string) (Config, error) {
 	if cfg.VaultDisableRedirects, err = envBool("VAULT_DISABLE_REDIRECTS", nil); err != nil {
 		return Config{}, err
 	}
+	if cfg.VaultRedirectOrigins, err = vault.ParseRedirectOrigins(env["VAULTCREDS_VAULT_REDIRECT_ORIGINS"]); err != nil {
+		return Config{}, err
+	}
 	switch {
 	case seen["cache"]:
 		cfg.CacheCredentials = flagCache
@@ -324,6 +360,26 @@ func Load(args []string, environ []string) (Config, error) {
 		return Config{}, err
 	}
 	if err := validate(cfg); err != nil {
+		return Config{}, err
+	}
+
+	if seen["scope-down-policy"] && strings.TrimSpace(flagScopePolicy) == "" {
+		return Config{}, errors.New("--scope-down-policy requires a non-empty file path")
+	}
+	if seen["scope-duration"] && strings.TrimSpace(flagScopeDuration) == "" {
+		return Config{}, errors.New("--scope-duration requires a duration")
+	}
+	cfg.Scope, err = loadScope(
+		firstSeen(flagScopePolicy, seen, "scope-down-policy", "", env, "VAULTCREDS_SCOPE_DOWN_POLICY", fc.ScopePolicyPath, ""),
+		firstSeen(flagScopeDuration, seen, "scope-duration", "", env, "VAULTCREDS_SCOPE_DURATION", fc.ScopeDuration, ""),
+		sts.ScopeRequest{
+			Description: firstSeen(flagScopeDescription, seen, "scope-description", "", env, "VAULTCREDS_SCOPE_DESCRIPTION", fc.ScopeDescription, ""),
+			Region: firstSeen(flagSTSRegion, seen, "sts-region", "", env, "VAULTCREDS_STS_REGION", fc.STSRegion,
+				envOrFile(env, "AWS_REGION", env["AWS_DEFAULT_REGION"])),
+			Endpoint: firstSeen(flagSTSEndpoint, seen, "sts-endpoint", "", env, "VAULTCREDS_STS_ENDPOINT", fc.STSEndpoint, ""),
+		},
+	)
+	if err != nil {
 		return Config{}, err
 	}
 
@@ -374,6 +430,15 @@ func validate(cfg Config) error {
 	}
 	if cfg.Mount == "" {
 		return errors.New("mount cannot be empty")
+	}
+	if err := vault.ValidateAddress(cfg.VaultAddr); err != nil {
+		return err
+	}
+	if err := vault.ValidateCredentialPath(cfg.Mount, cfg.Role, cfg.CredentialType); err != nil {
+		return err
+	}
+	if (cfg.VaultClientCert == "") != (cfg.VaultClientKey == "") {
+		return errors.New("VAULT_CLIENT_CERT and VAULT_CLIENT_KEY must be set together")
 	}
 	if err := validateTTL(cfg.TTL); err != nil {
 		return err

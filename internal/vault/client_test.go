@@ -115,24 +115,38 @@ func TestClientVaultRedirectPolicy(t *testing.T) {
 		name                     string
 		status                   int
 		location                 string
+		allowlist                string
 		disabled, secondRedirect bool
+		skipVerify, crossOrigin  bool
 		wantRequests             int
 		wantErr                  bool
 	}{
-		{name: "301", status: 301, location: "https://active.example/v1/aws/sts/role", wantRequests: 2},
-		{name: "302", status: 302, location: "https://active.example/v1/aws/sts/role", wantRequests: 2},
-		{name: "307", status: 307, location: "https://active.example/v1/aws/sts/role", wantRequests: 2},
+		{name: "301", status: 301, location: "https://standby.example/v1/aws/sts/role", wantRequests: 2},
+		{name: "302", status: 302, location: "https://STANDBY.example:443/v1/aws/sts/role", wantRequests: 2},
+		{name: "307", status: 307, location: "https://standby.example/v1/aws/sts/role", wantRequests: 2},
 		{name: "relative", status: 307, location: "/v1/aws/sts/role", wantRequests: 2},
-		{name: "disabled", status: 307, location: "https://active.example/", disabled: true, wantRequests: 1, wantErr: true},
+		{name: "approved origin", status: 307, location: "https://active.example/", allowlist: "https://active.example:443", wantRequests: 2, crossOrigin: true},
+		{name: "unapproved origin", status: 307, location: "https://active.example/", wantRequests: 1, wantErr: true},
+		{name: "different port", status: 307, location: "https://active.example:8200/", allowlist: "https://active.example", wantRequests: 1, wantErr: true},
+		{name: "same host different port", status: 307, location: "https://standby.example:8200/", wantRequests: 1, wantErr: true},
+		{name: "disable wins", status: 307, location: "https://active.example/", allowlist: "https://active.example", disabled: true, wantRequests: 1, wantErr: true},
+		{name: "unverified TLS", status: 307, location: "https://active.example/", allowlist: "https://active.example", skipVerify: true, wantRequests: 1, wantErr: true},
 		{name: "downgrade", status: 307, location: "http://active.example/", wantRequests: 1, wantErr: true},
-		{name: "chain", status: 307, location: "https://active.example/", secondRedirect: true, wantRequests: 2, wantErr: true},
+		{name: "chain", status: 307, location: "https://standby.example/", secondRedirect: true, wantRequests: 2, wantErr: true},
 		{name: "303", status: 303, location: "https://active.example/", wantRequests: 1, wantErr: true},
 		{name: "308", status: 308, location: "https://active.example/", wantRequests: 1, wantErr: true},
 		{name: "missing location", status: 307, wantRequests: 1, wantErr: true},
 		{name: "invalid location", status: 307, location: "http://%invalid", wantRequests: 1, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, err := NewClient(ClientConfig{Addr: "https://standby.example", Token: "test-token", Namespace: "team", DisableRedirects: tc.disabled})
+			origins, err := ParseRedirectOrigins(tc.allowlist)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := NewClient(ClientConfig{
+				Addr: "https://standby.example", Token: "test-token", Namespace: "team",
+				DisableRedirects: tc.disabled, SkipVerify: tc.skipVerify, RedirectOrigins: origins,
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -160,14 +174,36 @@ func TestClientVaultRedirectPolicy(t *testing.T) {
 				}
 				return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"lease_duration":3600,"data":{"access_key":"AKIA","secret_key":"SECRET","security_token":"SESSION"}}`)), Request: r}, nil
 			})
-			_, err = c.GetAWSCredentials(t.Context(), "aws", "role", "sts", "")
+			creds, err := c.GetAWSCredentials(t.Context(), "aws", "role", "sts", "")
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("error=%v wantErr=%v", err, tc.wantErr)
 			}
 			if requests != tc.wantRequests {
 				t.Fatalf("requests=%d want=%d", requests, tc.wantRequests)
 			}
+			if creds.CrossOriginRedirect != tc.crossOrigin {
+				t.Fatalf("cross-origin result=%v want=%v", creds.CrossOriginRedirect, tc.crossOrigin)
+			}
 		})
+	}
+}
+
+func TestCrossOriginTLSUsesDestinationName(t *testing.T) {
+	origins, err := ParseRedirectOrigins("https://active.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := NewClient(ClientConfig{
+		Addr: "https://standby.example", Token: "test-token",
+		TLSServerName: "standby.internal", RedirectOrigins: origins,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := c.httpClient.Transport.(*http.Transport).TLSClientConfig
+	redirect := c.crossOriginClient.Transport.(*http.Transport).TLSClientConfig
+	if initial.ServerName != "standby.internal" || redirect.ServerName != "" || redirect.InsecureSkipVerify {
+		t.Fatal("redirect client did not preserve independent hostname verification")
 	}
 }
 
@@ -248,8 +284,8 @@ func TestClientGetAWSCredentialsError(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	if !strings.Contains(err.Error(), "permission denied") {
-		t.Fatalf("expected permission denied in error, got: %v", err)
+	if !strings.Contains(err.Error(), "403") || strings.Contains(err.Error(), "permission denied") {
+		t.Fatalf("expected status without server message in error, got: %v", err)
 	}
 }
 

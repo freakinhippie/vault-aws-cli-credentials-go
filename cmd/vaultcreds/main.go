@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/awscred"
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/cache"
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/config"
+	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/sts"
 	"github.com/freakinhippie/vault-aws-cli-credentials-go/internal/vault"
 )
 
@@ -35,6 +37,10 @@ type vaultClient interface {
 	GetAWSCredentials(ctx context.Context, mount, role, credentialType, ttl string) (vault.AWSCredentials, error)
 }
 
+type scopedCredentialClient interface {
+	GetScopedCredentials(context.Context, sts.SourceCredentials, sts.ScopeRequest) (sts.ScopedCredentials, error)
+}
+
 type credentialCache interface {
 	Load(key string) (cache.CachedCredentials, bool, error)
 	Save(key string, creds cache.CachedCredentials) error
@@ -47,6 +53,7 @@ type credentialCache interface {
 type runDeps struct {
 	newTokenResolver func() tokenResolver
 	newVaultClient   func(cfg vault.ClientConfig) (vaultClient, error)
+	newSTSClient     func() scopedCredentialClient
 	newCacheStore    func(context.Context, string) (credentialCache, error)
 }
 
@@ -57,6 +64,9 @@ func defaultRunDeps() runDeps {
 		},
 		newVaultClient: func(cfg vault.ClientConfig) (vaultClient, error) {
 			return vault.NewClient(cfg)
+		},
+		newSTSClient: func() scopedCredentialClient {
+			return sts.NewClient()
 		},
 		newCacheStore: func(ctx context.Context, scope string) (credentialCache, error) {
 			return cache.NewProcessStore(ctx, scope)
@@ -96,9 +106,7 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		_, _ = fmt.Fprintln(stdout, "configuration is valid")
 		return 0
 	}
-	// Bound the whole credential path (token helper + Vault request) with one
-	// deadline and honor SIGINT/SIGTERM so a hung token helper can never wedge
-	// the AWS CLI indefinitely.
+	// Bound token lookup, Vault issuance, and any STS scoping with one deadline.
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	timeout := cfg.ClientTimeout
@@ -112,9 +120,31 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		return runCacheMaintenance(ctx, cfg, stdout, stderr, deps)
 	}
 
-	cacheKey := cache.BuildKey(cfg.VaultAddr, cfg.VaultNamespace, cfg.Mount, cfg.Role, cfg.CredentialType, cfg.TTL)
+	tokenResolver := deps.newTokenResolver()
+	token, err := tokenResolver.Resolve(ctx, vault.TokenOptions{
+		Token:       cfg.VaultToken,
+		TokenHelper: cfg.VaultTokenHelper,
+	})
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "vault token error: %v\n", err)
+		return 2
+	}
+
+	scoping := cfg.Scope.Enabled()
+	var cacheKey string
 	var credentialCache credentialCache
 	if cfg.CacheCredentials {
+		var scopeFields []string
+		if scoping {
+			scopeFields = []string{
+				cfg.Scope.Policy,
+				strconv.FormatInt(int64(cfg.Scope.DurationSeconds), 10),
+				cfg.Scope.Description,
+				cfg.Scope.Region,
+				cfg.Scope.Endpoint,
+			}
+		}
+		cacheKey = cache.BuildTokenKey(cfg.VaultAddr, cfg.VaultNamespace, cfg.Mount, cfg.Role, cfg.CredentialType, cfg.TTL, token, scopeFields...)
 		credentialCache, err = deps.newCacheStore(ctx, cfg.CacheKeyctlScope)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "cache warning: disabling credential caching (%v)\n", err)
@@ -125,7 +155,7 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 			if err != nil {
 				_, _ = fmt.Fprintf(stderr, "cache warning: disabling credential caching after read failure (%v)\n", err)
 				credentialCache = nil
-			} else if ok {
+			} else if ok && (!scoping || cached.SessionToken != "") {
 				return writeOutput(stdout, stderr, awscred.ProcessOutput{
 					AccessKeyID:     cached.AccessKeyID,
 					SecretAccessKey: cached.SecretAccessKey,
@@ -134,16 +164,6 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 				})
 			}
 		}
-	}
-
-	tokenResolver := deps.newTokenResolver()
-	token, err := tokenResolver.Resolve(ctx, vault.TokenOptions{
-		Token:       cfg.VaultToken,
-		TokenHelper: cfg.VaultTokenHelper,
-	})
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "vault token error: %v\n", err)
-		return 2
 	}
 
 	client, err := deps.newVaultClient(vault.ClientConfig{
@@ -155,6 +175,10 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		SkipVerify:       cfg.VaultSkipVerify,
 		ClientTimeout:    cfg.ClientTimeout,
 		DisableRedirects: cfg.VaultDisableRedirects,
+		RedirectOrigins:  cfg.VaultRedirectOrigins,
+		TLSServerName:    cfg.VaultTLSServerName,
+		ClientCertPath:   cfg.VaultClientCert,
+		ClientKeyPath:    cfg.VaultClientKey,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "vault client error: %v\n", err)
@@ -167,7 +191,38 @@ func runWithDeps(args []string, environ []string, stdout, stderr io.Writer, deps
 		return 1
 	}
 
-	if credentialCache != nil && creds.Expiration != nil {
+	// A response from a second origin must not be reused as a response from
+	// the configured Vault address, even after STS scoping.
+	cacheable := !creds.CrossOriginRedirect
+	if scoping {
+		if creds.SessionToken == "" {
+			_, _ = fmt.Fprintln(stderr, "STS request error: scoping requires temporary AWS credentials from Vault")
+			return 1
+		}
+		scoped, err := deps.newSTSClient().GetScopedCredentials(ctx, sts.SourceCredentials{
+			AccessKeyID:     creds.AccessKeyID,
+			SecretAccessKey: creds.SecretAccessKey,
+			SessionToken:    creds.SessionToken,
+		}, cfg.Scope)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "STS request error: %v\n", err)
+			return 1
+		}
+		now := time.Now()
+		if scoped.AccessKeyID == "" || scoped.SecretAccessKey == "" || scoped.SessionToken == "" || !scoped.Expiration.After(now) {
+			_, _ = fmt.Fprintln(stderr, "STS response error: scoped session credentials are incomplete or expired")
+			return 1
+		}
+		expiration := awscred.SkewedExpiration(scoped.Expiration, scoped.Expiration.Sub(now)).UTC().Format(time.RFC3339Nano)
+		creds = vault.AWSCredentials{
+			AccessKeyID:     scoped.AccessKeyID,
+			SecretAccessKey: scoped.SecretAccessKey,
+			SessionToken:    scoped.SessionToken,
+			Expiration:      &expiration,
+		}
+	}
+
+	if credentialCache != nil && cacheable && creds.Expiration != nil {
 		if err := credentialCache.Save(cacheKey, cache.CachedCredentials{
 			AccessKeyID:     creds.AccessKeyID,
 			SecretAccessKey: creds.SecretAccessKey,
@@ -224,7 +279,7 @@ func runCacheMaintenance(ctx context.Context, cfg config.Config, stdout, stderr 
 			if entry.Expiration != nil {
 				exp = entry.Expiration.UTC().Format(timeLayout)
 			}
-			_, _ = fmt.Fprintf(stdout, "%s\taccess_key=%s\texpires=%s\tstatus=%s\n", entry.Key, entry.AccessKey, exp, status)
+			_, _ = fmt.Fprintf(stdout, "%s\taccess_key=%s\texpires=%s\tstatus=%s\n", terminalField(entry.Key), terminalField(entry.AccessKey), exp, status)
 		}
 		return 0
 	case len(cfg.CachePurgeKeys) > 0:
@@ -302,13 +357,22 @@ func writeOutput(stdout, stderr io.Writer, payload awscred.ProcessOutput) int {
 		_, _ = fmt.Fprintln(stderr, "output error: refusing to emit credentials without an access key or secret key")
 		return 1
 	}
+	if payload.SessionToken != "" && payload.Expiration == nil {
+		_, _ = fmt.Fprintln(stderr, "output error: session credentials require an expiration")
+		return 1
+	}
 	if payload.Expiration != nil {
 		if strings.TrimSpace(*payload.Expiration) == "" {
 			_, _ = fmt.Fprintln(stderr, "output error: refusing to emit credentials with an empty expiration")
 			return 1
 		}
-		if _, err := time.Parse(time.RFC3339, *payload.Expiration); err != nil {
-			_, _ = fmt.Fprintf(stderr, "output error: invalid expiration %q (want RFC3339)\n", *payload.Expiration)
+		expiresAt, err := time.Parse(time.RFC3339, *payload.Expiration)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "output error: invalid expiration (want RFC3339)")
+			return 1
+		}
+		if !expiresAt.After(time.Now()) {
+			_, _ = fmt.Fprintln(stderr, "output error: refusing to emit expired credentials")
 			return 1
 		}
 	}
@@ -319,7 +383,10 @@ func writeOutput(stdout, stderr io.Writer, payload awscred.ProcessOutput) int {
 		return 1
 	}
 
-	_, _ = fmt.Fprintln(stdout, string(out))
+	if _, err := fmt.Fprintln(stdout, string(out)); err != nil {
+		_, _ = fmt.Fprintln(stderr, "output error: could not write credential document")
+		return 1
+	}
 	return 0
 }
 
@@ -349,4 +416,14 @@ func resolvedBinaryPath() string {
 		return p
 	}
 	return arg0
+}
+
+// terminalField prevents keyring metadata from injecting terminal control sequences.
+func terminalField(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
+			return '?'
+		}
+		return r
+	}, value)
 }

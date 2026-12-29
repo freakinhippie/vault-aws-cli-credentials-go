@@ -193,8 +193,8 @@ func TestBuildKeyOmitsRootNamespace(t *testing.T) {
 		t.Fatalf("expected root namespace omitted, got %q", key)
 	}
 	key = BuildKey("https://vault.example.com:8200", "root", "aws", "role", "sts", "1h")
-	if !strings.HasPrefix(key, "vault.example.com:8200/aws/sts/role/1h.") {
-		t.Fatalf("expected explicit root namespace omitted, got %q", key)
+	if !strings.HasPrefix(key, "vault.example.com:8200/root/aws/sts/role/1h.") {
+		t.Fatalf("expected explicit root namespace preserved, got %q", key)
 	}
 }
 
@@ -223,8 +223,8 @@ func TestBuildKeyNormalizesEquivalentContexts(t *testing.T) {
 
 	explicitRoot := BuildKey("https://vault.example.com", "root", "aws", "role", "sts", "1h")
 	implicit := BuildKey("https://vault.example.com", "", "aws", "role", "sts", "1h")
-	if explicitRoot != implicit {
-		t.Fatalf("explicit root namespace created duplicate cache context: %q != %q", explicitRoot, implicit)
+	if explicitRoot == implicit {
+		t.Fatalf("distinct namespace headers share a cache context: %q != %q", explicitRoot, implicit)
 	}
 }
 
@@ -387,5 +387,51 @@ func TestPurgeMalformedCredentialsWithFutureExpiration(t *testing.T) {
 	n, err := store.PurgeExpired()
 	if err != nil || n != 1 {
 		t.Fatalf("purge=%d err=%v", n, err)
+	}
+}
+
+func TestCacheKeysIsolateLoginAndExactRequest(t *testing.T) {
+	t.Parallel()
+	a := BuildTokenKey("https://vault.example", "", "aws", "role", "sts", "1h", "private-token-A")
+	b := BuildTokenKey("https://vault.example", "", "aws", "role", "sts", "1h", "private-token-B")
+	if a == b || strings.Contains(a, "private-token") || strings.Contains(b, "private-token") {
+		t.Fatal("cache key did not safely isolate Vault logins")
+	}
+	if !strings.Contains(a, ".v3-") {
+		t.Fatal("cache entry must use the policy version that rejects legacy redirected results")
+	}
+	if a == BuildKey("https://vault.example", "", "aws", "role", "sts", "1h") {
+		t.Fatal("legacy cache key reused")
+	}
+	for _, fields := range [][3]string{{"root", "aws", "role"}, {" ", "aws", "role"}, {"", "aws", "role "}, {"", " aws", "role"}} {
+		if a == BuildTokenKey("https://vault.example", fields[0], fields[1], fields[2], "sts", "1h", "private-token-A") {
+			t.Fatal("distinct request shared a cache key")
+		}
+	}
+	if a != BuildTokenKey("https://vault.example/", "", "aws", "role", "sts", "1h", "private-token-A") {
+		t.Fatal("equivalent request did not reuse cache key")
+	}
+}
+
+func TestCacheKeysIsolateScopedRequests(t *testing.T) {
+	key := func(token string, scope ...string) string {
+		return BuildTokenKey("https://vault.example", "", "aws", "role", "sts", "1h", token, scope...)
+	}
+	const token = "private-token"
+	scope := []string{"policy contents", "900", "description", "us-east-1", "https://sts.example"}
+	scoped := key(token, scope...)
+	if scoped == key(token) || scoped == key("another-token", scope...) || strings.Contains(scoped, token) ||
+		strings.Contains(scoped, scope[0]) || strings.Contains(scoped, scope[2]) {
+		t.Fatal("scoped key must bind the login and scope without exposing them")
+	}
+	for index, field := range scope {
+		changed := append([]string(nil), scope...)
+		changed[index] = field + "changed"
+		if scoped == key(token, changed...) {
+			t.Errorf("changing scope field %d reused the cache key", index)
+		}
+	}
+	if key(token, "a:b", "c") == key(token, "a", "b:c") {
+		t.Fatal("different scope field boundaries reused a cache key")
 	}
 }

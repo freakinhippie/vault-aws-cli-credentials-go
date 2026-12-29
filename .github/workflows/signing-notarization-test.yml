@@ -14,13 +14,22 @@ permissions:
 
 jobs:
   signing-notarization-test:
+    if: github.ref == 'refs/heads/main'
     runs-on: macos-latest
+    environment: apple-signing-test
     steps:
       - name: Checkout target ref
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           ref: ${{ inputs.ref != '' && inputs.ref || github.ref }}
+          persist-credentials: false
+
+      - name: Require target commit to be on main before accessing signing secrets
+        run: |
+          set -euo pipefail
+          git show-ref --verify --quiet refs/remotes/origin/main
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
 
       - name: Setup Go
         uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
@@ -31,6 +40,7 @@ jobs:
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           install-only: true
+          version: v2.18.2
 
       - name: Validate Apple signing and notarization secrets
         env:
@@ -67,8 +77,12 @@ jobs:
           set -euo pipefail
           KEYCHAIN_PATH="$RUNNER_TEMP/codesign-test.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -hex 20)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          umask 077
           CERT_PATH="$RUNNER_TEMP/developer_id_test.p12"
+          trap 'rm -f "$CERT_PATH"' EXIT
 
+          echo "APPLE_KEYCHAIN_PATH=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
           echo "$APPLE_DEVELOPER_ID_CERT_P12_B64" | base64 --decode > "$CERT_PATH"
 
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
@@ -77,9 +91,8 @@ jobs:
           security import "$CERT_PATH" \
             -k "$KEYCHAIN_PATH" \
             -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" \
-            -T /usr/bin/codesign \
-            -T /usr/bin/security \
-            -T /usr/bin/xcrun
+            -T /usr/bin/codesign
+          rm -f "$CERT_PATH"
           security set-key-partition-list \
             -S apple-tool:,apple:,codesign: \
             -s \
@@ -88,10 +101,6 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN_PATH" "/Library/Keychains/System.keychain"
           security default-keychain -d user -s "$KEYCHAIN_PATH"
 
-          {
-            echo "APPLE_KEYCHAIN_PATH=$KEYCHAIN_PATH"
-            echo "APPLE_KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD"
-          } >> "$GITHUB_ENV"
 
       - name: Verify imported code-signing identity
         env:
@@ -112,51 +121,31 @@ jobs:
           APPLE_NOTARY_API_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_B64 }}
         run: |
           set -euo pipefail
+          umask 077
           NOTARY_KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_NOTARY_KEY_ID}.p8"
+          echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
           echo "$APPLE_NOTARY_API_KEY_P8_B64" | base64 --decode > "$NOTARY_KEY_PATH"
           chmod 600 "$NOTARY_KEY_PATH"
-          echo "APPLE_NOTARY_KEY_PATH=$NOTARY_KEY_PATH" >> "$GITHUB_ENV"
 
       - name: Build signed snapshot artifacts (no publish)
         env:
           APPLE_CODESIGN_IDENTITY: ${{ vars.APPLE_CODESIGN_IDENTITY }}
-        run: goreleaser release --snapshot --clean --skip=publish --skip=announce --skip=chocolatey
-
-      - name: Notarize Darwin archives
-        env:
-          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_NOTARY_KEY_ID: ${{ vars.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ vars.APPLE_NOTARY_ISSUER_ID }}
-          APPLE_NOTARY_KEY_PATH: ${{ vars.APPLE_NOTARY_KEY_PATH }}
-        run: |
-          set -euo pipefail
-          if [ -z "${APPLE_NOTARY_KEY_PATH:-}" ] || [ ! -f "$APPLE_NOTARY_KEY_PATH" ]; then
-            echo "Missing notary API key file at APPLE_NOTARY_KEY_PATH: ${APPLE_NOTARY_KEY_PATH:-<unset>}" >&2
-            exit 1
-          fi
-          shopt -s nullglob
-          files=(dist/*_darwin_*.zip)
-          if [ "${#files[@]}" -eq 0 ]; then
-            echo "No Darwin zip artifacts found in dist/" >&2
-            exit 1
-          fi
-
-          for file in "${files[@]}"; do
-            echo "Submitting $file for notarization"
-            xcrun notarytool submit "$file" \
-              --key "$APPLE_NOTARY_KEY_PATH" \
-              --key-id "$APPLE_NOTARY_KEY_ID" \
-              --issuer "$APPLE_NOTARY_ISSUER_ID" \
-              --team-id "$APPLE_TEAM_ID" \
-              --wait
-          done
+          APPLE_NOTARY_KEY_PATH: ${{ env.APPLE_NOTARY_KEY_PATH }}
+        run: goreleaser release --snapshot --clean --skip=publish --skip=announce --skip=chocolatey --skip=homebrew
 
       - name: Cleanup temporary keychain and build artifacts
         if: always()
         env:
           APPLE_KEYCHAIN_PATH: ${{ env.APPLE_KEYCHAIN_PATH }}
+          APPLE_NOTARY_KEY_PATH: ${{ env.APPLE_NOTARY_KEY_PATH }}
         run: |
           set -euo pipefail
+          rm -f "$RUNNER_TEMP/developer_id_test.p12"
+          if [ -n "${APPLE_NOTARY_KEY_PATH:-}" ]; then
+            rm -f "$APPLE_NOTARY_KEY_PATH"
+          fi
           if [ -n "${APPLE_KEYCHAIN_PATH:-}" ] && [ -f "$APPLE_KEYCHAIN_PATH" ]; then
             security delete-keychain "$APPLE_KEYCHAIN_PATH"
           fi
