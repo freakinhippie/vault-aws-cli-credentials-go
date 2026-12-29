@@ -94,7 +94,7 @@ func TestVaultCredsWithVaultDevSTS(t *testing.T) {
 		"VAULT_ADDR="+addr,
 		"VAULT_TOKEN=root",
 	)
-	out, err := cmd.CombinedOutput()
+	out, err := credentialProcessOutput(cmd)
 	if err != nil {
 		t.Fatalf("run vaultcreds: %v\noutput: %s", err, string(out))
 	}
@@ -119,7 +119,7 @@ func TestVaultCredsWithVaultDevSTS(t *testing.T) {
 		"--sts-region=us-east-1", "--sts-endpoint="+aws.URL(), "--scope-down-policy="+policyPath, "--scope-duration=15m")
 	scoped.Dir = repoRoot
 	scoped.Env = cmd.Env
-	out, err = scoped.CombinedOutput()
+	out, err = credentialProcessOutput(scoped)
 	if err != nil {
 		t.Fatalf("run vaultcreds with scoping: %v\noutput: %s", err, out)
 	}
@@ -195,7 +195,7 @@ func TestVaultCredsWithVaultDevCreds(t *testing.T) {
 			"VAULT_ADDR="+addr,
 			"VAULT_TOKEN=root",
 		)
-		out, err := cmd.CombinedOutput()
+		out, err := credentialProcessOutput(cmd)
 		if err != nil {
 			t.Fatalf("run vaultcreds: %v\noutput: %s", err, string(out))
 		}
@@ -251,7 +251,7 @@ func TestVaultCredsWithVaultConfigTLSSTS(t *testing.T) {
 	cmd := exec.Command("go", "run", "./cmd/vaultcreds", "--config", cfgPath)
 	cmd.Dir = repoRoot
 	cmd.Env = cleanVaultCredsEnv()
-	out, err := cmd.CombinedOutput()
+	out, err := credentialProcessOutput(cmd)
 	if err != nil {
 		t.Fatalf("run vaultcreds tls sts: %v\noutput: %s", err, string(out))
 	}
@@ -298,7 +298,7 @@ func TestVaultCredsWithVaultConfigTLSCreds(t *testing.T) {
 	cmd := exec.Command("go", "run", "./cmd/vaultcreds", "--config", cfgPath)
 	cmd.Dir = repoRoot
 	cmd.Env = cleanVaultCredsEnv()
-	out, err := cmd.CombinedOutput()
+	out, err := credentialProcessOutput(cmd)
 	if err != nil {
 		t.Fatalf("run vaultcreds tls creds: %v\noutput: %s", err, string(out))
 	}
